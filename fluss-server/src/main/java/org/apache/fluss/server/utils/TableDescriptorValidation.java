@@ -18,6 +18,7 @@
 package org.apache.fluss.server.utils;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
@@ -134,7 +135,7 @@ public class TableDescriptorValidation {
         checkMinInSyncReplicas(tableConf);
         checkVariantStorageFormat(tableConf, schema);
         checkLogFormat(tableConf, hasPrimaryKey);
-        checkArrowCompression(tableConf);
+        checkLogCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
         checkUpsertSkipUnchanged(tableConf, hasPrimaryKey);
         checkDeleteBehavior(tableConf, hasPrimaryKey);
@@ -592,10 +593,27 @@ public class TableDescriptorValidation {
         }
     }
 
-    private static void checkArrowCompression(Configuration tableConf) {
-        if (tableConf.containsKey(ConfigOptions.TABLE_LOG_ARROW_COMPRESSION_ZSTD_LEVEL.key())) {
-            int compressionLevel =
-                    tableConf.get(ConfigOptions.TABLE_LOG_ARROW_COMPRESSION_ZSTD_LEVEL);
+    @SuppressWarnings("deprecation")
+    private static void checkLogCompression(Configuration tableConf) {
+        checkZstdCompressionLevel(tableConf, ConfigOptions.TABLE_LOG_ARROW_COMPRESSION_ZSTD_LEVEL);
+        checkZstdCompressionLevel(tableConf, ConfigOptions.TABLE_LOG_COMPRESSION_ZSTD_LEVEL);
+        LogFormat logFormat = tableConf.get(ConfigOptions.TABLE_LOG_FORMAT);
+        if (logFormat == LogFormat.INDEXED
+                && tableConf
+                                .getOptional(ConfigOptions.TABLE_LOG_COMPRESSION_TYPE)
+                                .orElse(LogCompressionType.NONE)
+                        != LogCompressionType.NONE) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' must be NONE for the INDEXED log format.",
+                            ConfigOptions.TABLE_LOG_COMPRESSION_TYPE.key()));
+        }
+    }
+
+    private static void checkZstdCompressionLevel(
+            Configuration tableConf, ConfigOption<Integer> levelOption) {
+        if (tableConf.containsKey(levelOption.key())) {
+            int compressionLevel = tableConf.get(levelOption);
             if (compressionLevel < 1 || compressionLevel > 22) {
                 throw new InvalidConfigException(
                         "Invalid ZSTD compression level: "

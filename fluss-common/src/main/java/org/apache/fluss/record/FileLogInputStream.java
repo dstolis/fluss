@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
@@ -165,6 +166,11 @@ public class FileLogInputStream
         @Override
         public int leaderEpoch() {
             return loadBatchHeader().leaderEpoch();
+        }
+
+        @Override
+        public LogCompressionType compressionType() {
+            return loadBatchHeader().compressionType();
         }
 
         @Override

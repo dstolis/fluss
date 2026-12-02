@@ -26,12 +26,14 @@ import org.apache.fluss.record.FileLogInputStream.FileChannelLogRecordBatch;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.shaded.arrow.com.google.flatbuffers.FlatBufferBuilder;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.BodyCompression;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.Buffer;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.FieldNode;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.Message;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.flatbuf.RecordBatch;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.TypeLayout;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.compression.CompressionUtil;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.compression.NoCompressionCodec;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.WriteChannel;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.ArrowBodyCompression;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.ipc.message.ArrowBuffer;
@@ -61,6 +63,7 @@ import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
 import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.V0_RECORD_BATCH_HEADER_SIZE;
@@ -312,7 +315,9 @@ public class FileLogProjection {
         // zero-length body has a different FlatBuffer layout from the metadata estimate.
         byte[] headerMetadata =
                 serializeArrowRecordBatchMetadata(
-                        projectedArrowBatch, arrowBodyLength, currentProjection.bodyCompression);
+                        projectedArrowBatch,
+                        arrowBodyLength,
+                        storedBodyCompression(metadata, currentProjection.bodyCompression));
         int newBatchSizeInBytes =
                 recordBatchHeaderSize
                         + changeTypeBytes
@@ -372,6 +377,27 @@ public class FileLogProjection {
         }
 
         return new ProjectedArrowBatch(numRecords, newNodes, newBufferLayouts, selectedBuffers);
+    }
+
+    /**
+     * Returns the compression of the buffers of the stored batch. The projected batch keeps the
+     * buffers as they are, so it must carry the codec they were written with. That is not always
+     * the codec the table is configured with: a writer that only knows the deprecated options
+     * compresses with their value, and the options may point to another codec.
+     *
+     * @param configured the compression the table is configured with, reused when it is the stored
+     *     one
+     */
+    private static ArrowBodyCompression storedBodyCompression(
+            Message metadata, ArrowBodyCompression configured) {
+        BodyCompression stored = ((RecordBatch) metadata.header(new RecordBatch())).compression();
+        if (stored == null) {
+            return NoCompressionCodec.DEFAULT_BODY_COMPRESSION;
+        }
+        if (stored.codec() == configured.getCodec() && stored.method() == configured.getMethod()) {
+            return configured;
+        }
+        return new ArrowBodyCompression(stored.codec(), stored.method());
     }
 
     /**
@@ -456,7 +482,7 @@ public class FileLogProjection {
 
     /**
      * Read log header fully or fail with EOFException if there is no enough bytes to read a full
-     * log header. This handles different log header size for magic v0, v1 and v2.
+     * log header. This handles different log header size for magic v0, v1, v2 and v3.
      */
     static void readLogHeaderFullyOrFail(FileChannel channel, ByteBuffer buffer, int position)
             throws IOException {
@@ -482,7 +508,9 @@ public class FileLogProjection {
                                         + " read %d bytes, but reached end of file after reading %d"
                                         + " bytes. Started read from position %d.",
                                 channel, V1_RECORD_BATCH_HEADER_SIZE, size, position));
-            } else if (magic == LOG_MAGIC_VALUE_V2 && size < V2_RECORD_BATCH_HEADER_SIZE) {
+            } else if ((magic == LOG_MAGIC_VALUE_V2 || magic == LOG_MAGIC_VALUE_V3)
+                    && size < V2_RECORD_BATCH_HEADER_SIZE) {
+                // the V3 header has the layout of the V2 header
                 throw new EOFException(
                         String.format(
                                 "Failed to read v2 log header from file channel `%s`. Expected to"

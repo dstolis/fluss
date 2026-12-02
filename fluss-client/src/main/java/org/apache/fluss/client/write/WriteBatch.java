@@ -103,6 +103,18 @@ public abstract class WriteBatch {
     public abstract boolean isLogBatch();
 
     /**
+     * Builds the batch without compression from now on, because the receiving tablet server doesn't
+     * support compressed batches.
+     *
+     * @return false if the batch can't be built without its compression codec, as for an ARROW
+     *     batch, whose codec is part of the Arrow IPC body. Such a batch can't be sent to that
+     *     tablet server.
+     */
+    public boolean disableCompression() {
+        return false;
+    }
+
+    /**
      * try to append one write record to the record batch.
      *
      * @param writeRecord the record to write

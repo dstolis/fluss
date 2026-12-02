@@ -24,8 +24,10 @@ import org.apache.fluss.metadata.LogFormat;
  * Supported compression types for ARROW {@link LogFormat}.
  *
  * @since 0.6
+ * @deprecated use {@link LogCompressionType}, which is shared by all log formats.
  */
 @PublicEvolving
+@Deprecated
 public enum ArrowCompressionType {
     NONE,
     LZ4_FRAME,

@@ -294,6 +294,61 @@ class TableDescriptorValidationTest {
     }
 
     @Test
+    void testLogCompressionZstdLevel() {
+        TableDescriptorValidation.validateTableDescriptor(
+                logTableWithProperty(ConfigOptions.TABLE_LOG_COMPRESSION_ZSTD_LEVEL.key(), "22"),
+                100,
+                null);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateTableDescriptor(
+                                        logTableWithProperty(
+                                                ConfigOptions.TABLE_LOG_COMPRESSION_ZSTD_LEVEL
+                                                        .key(),
+                                                "0"),
+                                        100,
+                                        null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("Invalid ZSTD compression level: 0");
+    }
+
+    @Test
+    void testLogCompressionPerLogFormat() {
+        for (String format : new String[] {"arrow", "compacted"}) {
+            for (String type : new String[] {"NONE", "LZ4_FRAME", "ZSTD"}) {
+                TableDescriptorValidation.validateTableDescriptor(
+                        logTableWithProperties(
+                                ConfigOptions.TABLE_LOG_FORMAT.key(),
+                                format,
+                                ConfigOptions.TABLE_LOG_COMPRESSION_TYPE.key(),
+                                type),
+                        100,
+                        null);
+            }
+        }
+        TableDescriptorValidation.validateTableDescriptor(
+                logTableWithProperties(
+                        ConfigOptions.TABLE_LOG_FORMAT.key(),
+                        "indexed",
+                        ConfigOptions.TABLE_LOG_COMPRESSION_TYPE.key(),
+                        "NONE"),
+                100,
+                null);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateTableDescriptor(
+                                        logTableWithProperties(
+                                                ConfigOptions.TABLE_LOG_FORMAT.key(),
+                                                "indexed",
+                                                ConfigOptions.TABLE_LOG_COMPRESSION_TYPE.key(),
+                                                "ZSTD"),
+                                        100,
+                                        null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("must be NONE for the INDEXED log format");
+    }
+
+    @Test
     void testSkipUnchangedUpsertsRequiresPrimaryKey() {
         assertThatThrownBy(
                         () ->
@@ -774,6 +829,17 @@ class TableDescriptorValidationTest {
                 .property(
                         ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
                         String.valueOf(KvValueLayout.TAGGED.version()))
+                .build()
+                .withReplicationFactor(3);
+    }
+
+    private TableDescriptor logTableWithProperties(
+            String key1, String value1, String key2, String value2) {
+        return TableDescriptor.builder()
+                .schema(TestData.DATA1_SCHEMA)
+                .distributedBy(3)
+                .property(key1, value1)
+                .property(key2, value2)
                 .build()
                 .withReplicationFactor(3);
     }

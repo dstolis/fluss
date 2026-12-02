@@ -35,10 +35,12 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.BASE_OFFSET_LENGTH;
+import static org.apache.fluss.record.LogRecordBatchFormat.COMPRESSION_CODEC_SHIFT;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_LENGTH;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_LEADER_EPOCH;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
@@ -361,6 +363,10 @@ public class MemoryLogRecordsArrowBuilder implements AutoCloseable {
         byte attributes = 0;
         if (appendOnly) {
             attributes |= 0x01; // set appendOnly flag
+        }
+        if (magic >= LOG_MAGIC_VALUE_V3) {
+            // the codec of the Arrow IPC buffers, readers keep decoding from the IPC metadata
+            attributes |= (byte) (arrowWriter.getCompressionType().id() << COMPRESSION_CODEC_SHIFT);
         }
 
         outputView.writeByte(attributes);

@@ -55,6 +55,8 @@ import org.apache.fluss.plugin.PluginManager;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KeyRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
+import org.apache.fluss.record.LogRecords;
+import org.apache.fluss.record.LogRecordsDecompressor;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
@@ -195,6 +197,13 @@ public class ReplicaManager implements ServerReconfigurable {
     private static final short PUT_KV_VERSION_WITH_STORAGE_BACKPRESSURE = 2;
 
     private final Configuration conf;
+
+    /**
+     * The largest uncompressed records data of one compressed log record batch. An uncompressed
+     * batch can't be larger than a request, so compression doesn't raise the limit.
+     */
+    private final int maxUncompressedBatchSize;
+
     private final Scheduler scheduler;
     private final LogManager logManager;
     private final KvManager kvManager;
@@ -353,6 +362,11 @@ public class ReplicaManager implements ServerReconfigurable {
                         serverId,
                         conf.getInt(ConfigOptions.LOG_REPLICA_FETCH_OPERATION_PURGE_NUMBER));
         this.internalListenerName = conf.get(ConfigOptions.INTERNAL_LISTENER_NAME);
+        this.maxUncompressedBatchSize =
+                (int)
+                        Math.min(
+                                conf.get(ConfigOptions.NETTY_SERVER_MAX_REQUEST_SIZE).getBytes(),
+                                Integer.MAX_VALUE);
 
         this.replicaFetcherManager =
                 new ReplicaFetcherManager(
@@ -1677,6 +1691,8 @@ public class ReplicaManager implements ServerReconfigurable {
                 // so that if appending fails, we still account the bytes.
                 userMetrics.incBytesIn(userContext, replica.getTablePath(), records.sizeInBytes());
                 LOG.trace("Append records to local log tablet for table bucket {}", tb);
+                LogRecordsDecompressor.validateCompressedBatches(
+                        records, replica.getLogFormat(), maxUncompressedBatchSize);
                 LogAppendInfo appendInfo = replica.appendRecordsToLeader(records, requiredAcks);
 
                 long baseOffset = appendInfo.firstOffset();
@@ -1818,8 +1834,13 @@ public class ReplicaManager implements ServerReconfigurable {
                 limitScanResultForBucket =
                         new LimitScanResultForBucket(tableBucket, replica.limitKvScan(limit));
             } else {
+                // A limit scan has no version for compressed batches and returns few records,
+                // so compressed COMPACTED batches are always decompressed.
                 limitScanResultForBucket =
-                        new LimitScanResultForBucket(tableBucket, replica.limitLogScan(limit));
+                        new LimitScanResultForBucket(
+                                tableBucket,
+                                decompressBatches(
+                                        replica, replica.limitLogScan(limit), Integer.MAX_VALUE));
             }
         } catch (Exception e) {
             if (isUnexpectedException(e)) {
@@ -1835,6 +1856,24 @@ public class ReplicaManager implements ServerReconfigurable {
                     new LimitScanResultForBucket(tableBucket, ApiError.fromThrowable(e));
         }
         responseCallback.accept(limitScanResultForBucket);
+    }
+
+    /**
+     * Decompresses the compressed COMPACTED batches of the records read from the bucket, for a
+     * reader that can't read compressed batches. Returns the given records if there is nothing to
+     * decompress.
+     *
+     * @param maxBytes the size after which no further batch is returned
+     */
+    public LogRecords decompressBatches(TableBucket tableBucket, LogRecords records, int maxBytes)
+            throws IOException {
+        return decompressBatches(getReplicaOrException(tableBucket), records, maxBytes);
+    }
+
+    private LogRecords decompressBatches(Replica replica, LogRecords records, int maxBytes)
+            throws IOException {
+        return LogRecordsDecompressor.decompressBatches(
+                records, replica.getLogFormat(), maxUncompressedBatchSize, maxBytes);
     }
 
     public Map<TableBucket, LogReadResult> readFromLog(

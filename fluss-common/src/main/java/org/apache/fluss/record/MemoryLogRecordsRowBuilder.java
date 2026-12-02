@@ -17,18 +17,25 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.compression.LogCompressionInfo;
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.memory.AbstractPagedOutputView;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.MemorySegmentOutputView;
 import org.apache.fluss.record.bytesview.BytesView;
+import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
 import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.utils.crc.Crc32C;
 
 import java.io.IOException;
+import java.util.List;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.BASE_OFFSET_LENGTH;
+import static org.apache.fluss.record.LogRecordBatchFormat.COMPRESSION_CODEC_SHIFT;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_LENGTH;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_LEADER_EPOCH;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
@@ -38,7 +45,14 @@ import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize
 import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
-/** Abstract base builder for row-based MemoryLogRecords builders sharing common logic. */
+/**
+ * Abstract base builder for row-based MemoryLogRecords builders sharing common logic.
+ *
+ * <p>Records are always appended uncompressed. When the builder has a {@link LogCompressionInfo}
+ * and compression is enabled, {@link #build()} compresses the records data into a separate V3 batch
+ * whose compressed records data is one frame of the codec. The uncompressed batch is used instead
+ * when compression is disabled or doesn't make the batch smaller.
+ */
 public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
     protected static final int BUILDER_DEFAULT_OFFSET = 0;
 
@@ -50,8 +64,14 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
     protected final AbstractPagedOutputView pagedOutputView;
     protected final MemorySegment firstSegment;
     protected final boolean appendOnly;
+    private final LogCompressionInfo compressionInfo;
 
     private BytesView builtBuffer = null;
+    private boolean compressionEnabled = true;
+    private boolean compressionAttempted = false;
+    // the compressed V3 batch; the header is (re)written by build()
+    private MemorySegment compressedBatch = null;
+    private int compressedBatchSize = 0;
     private long writerId;
     private int batchSequence;
     private int currentRecordNumber;
@@ -66,7 +86,26 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
             byte magic,
             AbstractPagedOutputView pagedOutputView,
             boolean appendOnly) {
+        this(
+                baseLogOffset,
+                schemaId,
+                writeLimit,
+                magic,
+                pagedOutputView,
+                appendOnly,
+                LogCompressionInfo.NO_COMPRESSION);
+    }
+
+    protected MemoryLogRecordsRowBuilder(
+            long baseLogOffset,
+            int schemaId,
+            int writeLimit,
+            byte magic,
+            AbstractPagedOutputView pagedOutputView,
+            boolean appendOnly,
+            LogCompressionInfo compressionInfo) {
         this.appendOnly = appendOnly;
+        this.compressionInfo = compressionInfo;
         checkArgument(
                 schemaId <= Short.MAX_VALUE,
                 "schemaId shouldn't be greater than the max value of short: " + Short.MAX_VALUE);
@@ -130,12 +169,46 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
         if (builtBuffer != null) {
             return builtBuffer;
         }
-        writeBatchHeader();
-        builtBuffer =
-                MultiBytesView.builder()
-                        .addMemorySegmentByteViewList(pagedOutputView.getWrittenSegments())
-                        .build();
+        if (compressionEnabled && !compressionAttempted) {
+            compressionAttempted = true;
+            compressRecords();
+        }
+        if (compressionEnabled && compressedBatch != null) {
+            writeBatchHeader(
+                    compressedBatch,
+                    compressedBatchSize,
+                    LOG_MAGIC_VALUE_V3,
+                    compressionInfo.getCompressionType());
+            builtBuffer =
+                    MultiBytesView.builder()
+                            .addBytes(compressedBatch, 0, compressedBatchSize)
+                            .build();
+        } else {
+            writeBatchHeader(firstSegment, sizeInBytes, magic, LogCompressionType.NONE);
+            builtBuffer =
+                    MultiBytesView.builder()
+                            .addMemorySegmentByteViewList(pagedOutputView.getWrittenSegments())
+                            .build();
+        }
         return builtBuffer;
+    }
+
+    /**
+     * Sets whether {@link #build()} may compress the batch. A writer disables compression when the
+     * receiving tablet server doesn't support compressed batches. The records are compressed at
+     * most once, switching back and forth only rewrites the header.
+     */
+    public void setCompressionEnabled(boolean compressionEnabled) {
+        if (this.compressionEnabled != compressionEnabled) {
+            // trigger to rebuild the batch
+            this.builtBuffer = null;
+            this.compressionEnabled = compressionEnabled;
+        }
+    }
+
+    /** Whether the built batch is compressed. Only valid after {@link #build()}. */
+    public boolean isCompressed() {
+        return builtBuffer != null && compressionEnabled && compressedBatch != null;
     }
 
     public void setWriterState(long writerId, int batchBaseSequence) {
@@ -182,21 +255,91 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
     }
 
     // ----------------------- internal methods -------------------------------
-    private void writeBatchHeader() throws IOException {
+
+    /**
+     * Compresses the records data into {@link #compressedBatch}, leaving room for a V3 header. The
+     * compressed output may use at most one byte less than the uncompressed batch, so a compressed
+     * batch is never larger than the size accounted for it in the writer buffer pool. If it doesn't
+     * fit, the batch stays uncompressed.
+     */
+    private void compressRecords() {
+        if (compressionInfo.getCompressionType() == LogCompressionType.NONE
+                || currentRecordNumber == 0) {
+            return;
+        }
+        int compressedDataOffset = recordBatchHeaderSize(LOG_MAGIC_VALUE_V3);
+        int maxCompressedLength = sizeInBytes - 1 - compressedDataOffset;
+        if (maxCompressedLength <= 0) {
+            return;
+        }
+        int headerSize = recordBatchHeaderSize(magic);
+        int recordsSize = sizeInBytes - headerSize;
+        byte[] records;
+        int recordsOffset;
+        List<MemorySegmentBytesView> writtenSegments = pagedOutputView.getWrittenSegments();
+        MemorySegment firstWritten = writtenSegments.get(0).getMemorySegment();
+        if (writtenSegments.size() == 1 && !firstWritten.isOffHeap()) {
+            records = firstWritten.getArray();
+            recordsOffset = writtenSegments.get(0).getPosition() + headerSize;
+        } else {
+            records = copyRecords(writtenSegments, headerSize, recordsSize);
+            recordsOffset = 0;
+        }
+        byte[] batch = new byte[compressedDataOffset + maxCompressedLength];
+        int compressedLength =
+                compressionInfo.compress(
+                        records,
+                        recordsOffset,
+                        recordsSize,
+                        batch,
+                        compressedDataOffset,
+                        maxCompressedLength);
+        if (compressedLength < 0) {
+            return;
+        }
+        compressedBatchSize = compressedDataOffset + compressedLength;
+        compressedBatch = MemorySegment.wrap(batch);
+    }
+
+    private static byte[] copyRecords(
+            List<MemorySegmentBytesView> segments, int skipBytes, int recordsSize) {
+        byte[] records = new byte[recordsSize];
+        int skip = skipBytes;
+        int pos = 0;
+        for (MemorySegmentBytesView view : segments) {
+            int start = view.getPosition();
+            int length = view.getBytesLength();
+            if (skip >= length) {
+                skip -= length;
+                continue;
+            }
+            view.getMemorySegment().get(start + skip, records, pos, length - skip);
+            pos += length - skip;
+            skip = 0;
+        }
+        return records;
+    }
+
+    private void writeBatchHeader(
+            MemorySegment target,
+            int batchSize,
+            byte batchMagic,
+            LogCompressionType compressionType)
+            throws IOException {
         // pagedOutputView doesn't support seek to previous segment,
         // so we create a new output view on the first segment
-        MemorySegmentOutputView outputView = new MemorySegmentOutputView(firstSegment);
+        MemorySegmentOutputView outputView = new MemorySegmentOutputView(target);
         outputView.setPosition(0);
         // update header.
         outputView.writeLong(baseLogOffset);
-        outputView.writeInt(sizeInBytes - BASE_OFFSET_LENGTH - LENGTH_LENGTH);
-        outputView.writeByte(magic);
+        outputView.writeInt(batchSize - BASE_OFFSET_LENGTH - LENGTH_LENGTH);
+        outputView.writeByte(batchMagic);
 
         // write empty timestamp which will be overridden on server side
         outputView.writeLong(0);
 
         // write empty leaderEpoch which will be overridden on server side
-        if (magic >= LOG_MAGIC_VALUE_V2) {
+        if (batchMagic >= LOG_MAGIC_VALUE_V2) {
             outputView.writeInt(NO_LEADER_EPOCH);
         }
 
@@ -204,10 +347,13 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
         outputView.writeUnsignedInt(0);
 
         outputView.writeShort((short) schemaId);
-        // write attributes (currently only appendOnly flag)
-        outputView.writeBoolean(appendOnly);
-        // skip write attribute byte for now.
-        outputView.setPosition(lastOffsetDeltaOffset(magic));
+        byte attributes = 0;
+        if (appendOnly) {
+            attributes |= 0x01; // set appendOnly flag
+        }
+        attributes |= (byte) (compressionType.id() << COMPRESSION_CODEC_SHIFT);
+        outputView.writeByte(attributes);
+        outputView.setPosition(lastOffsetDeltaOffset(batchMagic));
         if (currentRecordNumber > 0) {
             outputView.writeInt(currentRecordNumber - 1);
         } else {
@@ -218,10 +364,22 @@ public abstract class MemoryLogRecordsRowBuilder<T> implements AutoCloseable {
         outputView.writeLong(writerId);
         outputView.writeInt(batchSequence);
         outputView.writeInt(currentRecordNumber);
+        if (batchMagic >= LOG_MAGIC_VALUE_V1) {
+            // row-based batches carry no statistics
+            outputView.writeInt(0);
+        }
 
         // Update crc.
-        long crc = Crc32C.compute(pagedOutputView.getWrittenSegments(), schemaIdOffset(magic));
-        outputView.setPosition(crcOffset(magic));
+        long crc;
+        if (target == firstSegment) {
+            crc = Crc32C.compute(pagedOutputView.getWrittenSegments(), schemaIdOffset(batchMagic));
+        } else {
+            int schemaIdOffset = schemaIdOffset(batchMagic);
+            crc =
+                    Crc32C.compute(
+                            target.wrap(0, batchSize), schemaIdOffset, batchSize - schemaIdOffset);
+        }
+        outputView.setPosition(crcOffset(batchMagic));
         outputView.writeUnsignedInt(crc);
     }
 }

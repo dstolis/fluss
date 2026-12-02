@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.compression.ArrowCompressionRatioEstimator;
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.memory.AbstractPagedOutputView;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.arrow.writers.ArrowFieldWriter;
@@ -345,6 +346,21 @@ public class ArrowWriter implements AutoCloseable {
             return currentBytes;
         } else {
             return (int) (currentBytes * estimatedCompressionRatio);
+        }
+    }
+
+    /** Returns the codec of the buffers of the Arrow IPC body written by this writer. */
+    public LogCompressionType getCompressionType() {
+        switch (compressionCodec.getCodecType()) {
+            case NO_COMPRESSION:
+                return LogCompressionType.NONE;
+            case LZ4_FRAME:
+                return LogCompressionType.LZ4_FRAME;
+            case ZSTD:
+                return LogCompressionType.ZSTD;
+            default:
+                throw new IllegalStateException(
+                        "Unsupported Arrow codec type: " + compressionCodec.getCodecType());
         }
     }
 

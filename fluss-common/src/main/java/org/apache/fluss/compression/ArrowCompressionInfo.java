@@ -17,11 +17,17 @@
 
 package org.apache.fluss.compression;
 
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.compression.CompressionCodec;
 
-/** Compression information for Arrow record batches. */
+/**
+ * Compression information for Arrow record batches.
+ *
+ * @deprecated use {@link LogCompressionInfo}, which is shared by all log formats.
+ */
+@Deprecated
+@SuppressWarnings("deprecation")
 public class ArrowCompressionInfo {
 
     public static final ArrowCompressionInfo DEFAULT_COMPRESSION =
@@ -63,20 +69,13 @@ public class ArrowCompressionInfo {
                 : compressionType + "-" + compressionLevel;
     }
 
+    /** Returns the compression of the buffers of ARROW batches of a table. */
     public static ArrowCompressionInfo fromConf(Configuration conf) {
-        ArrowCompressionType compressionType =
-                conf.get(ConfigOptions.TABLE_LOG_ARROW_COMPRESSION_TYPE);
-        if (compressionType == ArrowCompressionType.ZSTD) {
-            int compressionLevel = conf.get(ConfigOptions.TABLE_LOG_ARROW_COMPRESSION_ZSTD_LEVEL);
-            if (compressionLevel < 1 || compressionLevel > 22) {
-                throw new IllegalArgumentException(
-                        "Invalid ZSTD compression level: "
-                                + compressionLevel
-                                + ". Expected a value between 1 and 22.");
-            }
-            return new ArrowCompressionInfo(compressionType, compressionLevel);
-        } else {
-            return new ArrowCompressionInfo(compressionType, -1);
-        }
+        return LogCompressionInfo.fromConf(conf, LogFormat.ARROW).toArrowCompressionInfo();
+    }
+
+    /** Returns the codec of these Arrow batches as shared by all log formats. */
+    public LogCompressionType toLogCompressionType() {
+        return LogCompressionType.fromArrowCompressionType(compressionType);
     }
 }

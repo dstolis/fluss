@@ -19,6 +19,8 @@ package org.apache.fluss.record;
 
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.compression.LogCompressionInfo;
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
@@ -37,15 +39,21 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.BASE_OFFSET_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.COMMIT_TIMESTAMP_OFFSET;
+import static org.apache.fluss.record.LogRecordBatchFormat.COMPRESSION_CODEC_MASK;
+import static org.apache.fluss.record.LogRecordBatchFormat.COMPRESSION_CODEC_SHIFT;
+import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_LENGTH;
 import static org.apache.fluss.record.LogRecordBatchFormat.LENGTH_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_OVERHEAD;
 import static org.apache.fluss.record.LogRecordBatchFormat.MAGIC_OFFSET;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_LEADER_EPOCH;
@@ -76,6 +84,7 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  *   <li>V0 => {@link LogRecordBatchFormat#LOG_MAGIC_VALUE_V0}
  *   <li>V1 => {@link LogRecordBatchFormat#LOG_MAGIC_VALUE_V1}
  *   <li>V2 => {@link LogRecordBatchFormat#LOG_MAGIC_VALUE_V2}
+ *   <li>V3 => {@link LogRecordBatchFormat#LOG_MAGIC_VALUE_V3}
  * </ul>
  *
  * @since 0.1
@@ -84,6 +93,12 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 @PublicEvolving
 public class DefaultLogRecordBatch implements LogRecordBatch {
     private static final Logger LOG = LoggerFactory.getLogger(DefaultLogRecordBatch.class);
+
+    /**
+     * Upper bound of the size of one record read from a compressed batch. It stops a corrupt length
+     * from allocating a huge array before the frame fails.
+     */
+    private static final int MAX_COMPRESSED_RECORD_SIZE = 1 << 30;
 
     public static final byte APPEND_ONLY_FLAG_MASK = 0x01;
 
@@ -181,8 +196,31 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
         return Crc32C.compute(buffer, schemaIdOffset, sizeInBytes() - schemaIdOffset);
     }
 
+    /** The segment holding this batch. */
+    MemorySegment getSegment() {
+        return segment;
+    }
+
+    /** The position of this batch in {@link #getSegment()}. */
+    int getPosition() {
+        return position;
+    }
+
+    @Override
+    public LogCompressionType compressionType() {
+        if (magic < LOG_MAGIC_VALUE_V3) {
+            return LogCompressionType.NONE;
+        }
+        int id = (attributes() & COMPRESSION_CODEC_MASK) >>> COMPRESSION_CODEC_SHIFT;
+        try {
+            return LogCompressionType.fromId(id);
+        } catch (IllegalArgumentException e) {
+            throw new CorruptMessageException(
+                    "Unknown compression codec id " + id + " in log record batch.");
+        }
+    }
+
     private byte attributes() {
-        // note we're not using the byte of attributes now.
         return segment.get(attributeOffset(magic) + position);
     }
 
@@ -246,11 +284,25 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
             case ARROW:
                 return columnRecordIterator(context.getArrowReadPlan(schemaId));
             case INDEXED:
+                if (compressionType() != LogCompressionType.NONE) {
+                    throw new CorruptMessageException(
+                            "INDEXED log record batches can't be compressed, but the batch has codec "
+                                    + compressionType()
+                                    + ".");
+                }
                 return rowRecordIterator(
                         context.getRowType(schemaId),
                         context.getOutputProjectedRow(schemaId),
                         timestamp);
             case COMPACTED:
+                LogCompressionType compressionType = compressionType();
+                if (compressionType != LogCompressionType.NONE) {
+                    return compressedCompactedRowRecordIterator(
+                            compressionType,
+                            context.getRowType(schemaId),
+                            context.getOutputProjectedRow(schemaId),
+                            timestamp);
+                }
                 return compactedRowRecordIterator(
                         context.getRowType(schemaId),
                         context.getOutputProjectedRow(schemaId),
@@ -381,6 +433,98 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
 
             @Override
             public void close() {}
+        };
+    }
+
+    /**
+     * Reads the records of a compressed COMPACTED batch from a decompression stream, one record at
+     * a time. Each record is copied into its own array, so no buffer is allocated for the whole
+     * uncompressed batch.
+     */
+    private CloseableIterator<LogRecord> compressedCompactedRowRecordIterator(
+            LogCompressionType compressionType,
+            RowType rowType,
+            @Nullable ProjectedRow outputProjection,
+            long timestamp) {
+        DataType[] fieldTypes = rowType.getChildren().toArray(new DataType[0]);
+        int recordsDataOffset = recordsDataOffset();
+        InputStream in =
+                LogCompressionInfo.decompressStream(
+                        compressionType,
+                        segment,
+                        position + recordsDataOffset,
+                        sizeInBytes() - recordsDataOffset);
+        return new LogRecordIterator() {
+            private final byte[] lengthBytes = new byte[LENGTH_LENGTH];
+            private int rowId = 0;
+
+            @Override
+            protected LogRecord readNext(long baseOffset) {
+                readFully(lengthBytes, 0, lengthBytes.length);
+                int sizeInBytes = MemorySegment.wrap(lengthBytes).getInt(0);
+                if (sizeInBytes <= 0 || sizeInBytes > MAX_COMPRESSED_RECORD_SIZE) {
+                    throw new CorruptMessageException(
+                            "Invalid record size "
+                                    + sizeInBytes
+                                    + " in compressed log record batch.");
+                }
+                byte[] record = new byte[lengthBytes.length + sizeInBytes];
+                System.arraycopy(lengthBytes, 0, record, 0, lengthBytes.length);
+                readFully(record, lengthBytes.length, sizeInBytes);
+                CompactedLogRecord logRecord =
+                        CompactedLogRecord.readFrom(
+                                MemorySegment.wrap(record),
+                                0,
+                                baseOffset + rowId,
+                                timestamp,
+                                fieldTypes);
+                rowId++;
+                if (outputProjection == null) {
+                    return logRecord;
+                } else {
+                    return new GenericRecord(
+                            logRecord.logOffset(),
+                            logRecord.timestamp(),
+                            logRecord.getChangeType(),
+                            outputProjection.replaceRow(logRecord.getRow()));
+                }
+            }
+
+            @Override
+            protected boolean ensureNoneRemaining() {
+                try {
+                    return in.read() < 0;
+                } catch (IOException e) {
+                    throw new CorruptMessageException(
+                            "Invalid " + compressionType + " frame in log record batch.", e);
+                }
+            }
+
+            private void readFully(byte[] buffer, int offset, int length) {
+                int pos = 0;
+                try {
+                    while (pos < length) {
+                        int n = in.read(buffer, offset + pos, length - pos);
+                        if (n < 0) {
+                            throw new CorruptMessageException(
+                                    "The "
+                                            + compressionType
+                                            + " frame ended before all "
+                                            + getRecordCount()
+                                            + " records of the log record batch were read.");
+                        }
+                        pos += n;
+                    }
+                } catch (IOException e) {
+                    throw new CorruptMessageException(
+                            "Invalid " + compressionType + " frame in log record batch.", e);
+                }
+            }
+
+            @Override
+            public void close() {
+                IOUtils.closeQuietly(in);
+            }
         };
     }
 
@@ -579,7 +723,7 @@ public class DefaultLogRecordBatch implements LogRecordBatch {
      * Get the offset where records data starts, relative to the batch start. For V1+, records start
      * after the fixed header + statistics data. For V0, records start right after the header.
      */
-    private int recordsDataOffset() {
+    int recordsDataOffset() {
         int headerSize = recordBatchHeaderSize(magic);
         if (magic >= LOG_MAGIC_VALUE_V1) {
             int statsLength = segment.getInt(position + statisticsLengthOffset(magic));

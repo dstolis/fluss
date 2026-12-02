@@ -21,6 +21,7 @@ import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.LogRecordBatchFormat;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
@@ -56,6 +57,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
+
 /**
  * Utils for making rpc request/response from inner object or convert inner class to rpc
  * request/response for client and server.
@@ -90,6 +93,27 @@ public class CommonRpcMessageUtils {
      * <p>Normal and historical write buckets cannot be mixed in the same request, so the first
      * bucket determines the request type.
      */
+    /**
+     * Whether the request carries a compressed batch, that is a V3 batch whose compression codec is
+     * not NONE. Only the header of the first batch of each bucket is read; a writer sends one batch
+     * per bucket.
+     */
+    public static boolean hasCompressedBatch(ProduceLogRequest produceLogRequest) {
+        int attributeOffset = LogRecordBatchFormat.attributeOffset(LOG_MAGIC_VALUE_V3);
+        for (int i = 0; i < produceLogRequest.getBucketsReqsCount(); i++) {
+            ByteBuf records = produceLogRequest.getBucketsReqAt(i).getRecordsSlice();
+            if (records.readableBytes() > attributeOffset
+                    && records.getByte(records.readerIndex() + LogRecordBatchFormat.MAGIC_OFFSET)
+                            >= LOG_MAGIC_VALUE_V3
+                    && (records.getByte(records.readerIndex() + attributeOffset)
+                                    & LogRecordBatchFormat.COMPRESSION_CODEC_MASK)
+                            != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static boolean hasHistoricalProduce(ProduceLogRequest produceLogRequest) {
         return produceLogRequest.getBucketsReqsCount() > 0
                 && produceLogRequest.getBucketsReqAt(0).hasOriginalPartitionName();

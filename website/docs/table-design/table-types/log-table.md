@@ -78,8 +78,8 @@ Log compression significantly reduces networking and storage costs. Benchmark re
 Furthermore, read/write throughput improves substantially due to reduced networking overhead.
 
 By default, the Log Table uses the `ZSTD` compression codec with a compression level of `3`.
-You can change the compression codec by setting the `table.log.arrow.compression.type` property to `NONE`, `LZ4_FRAME`, or `ZSTD`.
-You can also adjust the compression level for `ZSTD` by setting the `table.log.arrow.compression.zstd.level` property to a value between `1` and `22`.
+You can change the compression codec by setting the `table.log.compression.type` property to `NONE`, `LZ4_FRAME`, or `ZSTD`.
+You can also adjust the compression level for `ZSTD` by setting the `table.log.compression.zstd.level` property to a value between `1` and `22`.
 
 For example:
 
@@ -92,7 +92,7 @@ CREATE TABLE log_table (
   address STRING
 )
 WITH (
-  'table.log.arrow.compression.type' = 'LZ4_FRAME'
+  'table.log.compression.type' = 'LZ4_FRAME'
 );
 
 -- Set the 'ZSTD' compression level to 2
@@ -103,15 +103,16 @@ CREATE TABLE log_table (
   address STRING
 )
 WITH (
-  'table.log.arrow.compression.zstd.level' = '2'
+  'table.log.compression.zstd.level' = '2'
 );
 ```
 
 In the above example, we set the compression codec to `LZ4_FRAME` and the compression level to `2`.
 
 :::note 
-1. Currently, the compression codec and compression level are only supported for arrow format. If you set `'table.log.format'='indexed'`, the compression codec and compression level will be ignored.
-2. The valid range of `table.log.arrow.compression.zstd.level` is 1 to 22.
+1. The same options also compress the `COMPACTED` format, where they are off by default, see [COMPACTED with Compression](/table-design/data-formats.md#compacted-with-compression). The `INDEXED` format only supports `NONE`.
+2. The valid range of `table.log.compression.zstd.level` is 1 to 22.
+3. `table.log.arrow.compression.type` and `table.log.arrow.compression.zstd.level` are deprecated. They still configure `ARROW` tables when the new options are not set.
 :::
 
 ## Change Data Feed

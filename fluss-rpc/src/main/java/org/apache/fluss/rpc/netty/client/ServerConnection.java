@@ -26,6 +26,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.RetriableAuthenticationException;
+import org.apache.fluss.exception.UnsupportedCompressionException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.ApiMessage;
@@ -79,6 +80,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
+import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasCompressedBatch;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
 import static org.apache.fluss.utils.IOUtils.closeQuietly;
@@ -88,6 +90,7 @@ import static org.apache.fluss.utils.IOUtils.closeQuietly;
 final class ServerConnection {
     private static final Logger LOG = LoggerFactory.getLogger(ServerConnection.class);
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
+    private static final short COMPRESSED_PRODUCE_LOG_MIN_VERSION = 2;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
 
@@ -469,6 +472,19 @@ final class ServerConnection {
                                 + version
                                 + '.');
             }
+        }
+
+        if (apiKey == ApiKeys.PRODUCE_LOG
+                && version < COMPRESSED_PRODUCE_LOG_MIN_VERSION
+                && hasCompressedBatch((ProduceLogRequest) rawRequest)) {
+            throw new UnsupportedCompressionException(
+                    "Compressed log record batches require PRODUCE_LOG version "
+                            + COMPRESSED_PRODUCE_LOG_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
         }
 
         if (apiKey == ApiKeys.PUT_KV && version < HISTORICAL_PUT_KV_MIN_VERSION) {

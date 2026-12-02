@@ -44,8 +44,13 @@ public enum ApiKeys {
     // Version 1: table deletions carry the actual table ID and an explicit deletion flag.
     UPDATE_METADATA(1013, 0, 1, PRIVATE),
     // Version 1: Supports original_partition_name in requests and responses for historical writes.
-    PRODUCE_LOG(1014, 0, 1, PUBLIC),
-    FETCH_LOG(1015, 0, 0, PUBLIC),
+    // Version 2: Requests may carry compressed COMPACTED batches (V3 batches whose compression
+    // codec
+    // is not NONE).
+    PRODUCE_LOG(1014, 0, 2, PUBLIC),
+    // Version 1: Responses may carry compressed COMPACTED batches. For version 0 the server
+    // decompresses them into V0 batches.
+    FETCH_LOG(1015, 0, 1, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from

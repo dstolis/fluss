@@ -19,6 +19,7 @@ package org.apache.fluss.record;
 
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.compression.ArrowCompressionType;
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
@@ -61,6 +62,7 @@ import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.record.LogRecordBatchStatisticsTestUtils.createAllColumnsStatsMapping;
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
@@ -115,7 +117,13 @@ public class MemoryLogRecordsArrowBuilderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
+    @ValueSource(
+            bytes = {
+                LOG_MAGIC_VALUE_V0,
+                LOG_MAGIC_VALUE_V1,
+                LOG_MAGIC_VALUE_V2,
+                LOG_MAGIC_VALUE_V3
+            })
     void testAppend(byte recordBatchMagic) throws Exception {
         int maxSizeInBytes = 1024;
         ArrowWriter writer =
@@ -198,6 +206,48 @@ public class MemoryLogRecordsArrowBuilderTest {
 
         // compare the size of two batches.
         assertThat(sizeInBytes1).isGreaterThan(sizeInBytes2);
+    }
+
+    @ParameterizedTest
+    @MethodSource("compressionInfos")
+    void testCompressionCodecInV3Header(ArrowCompressionInfo compressionInfo) throws Exception {
+        ArrowWriter writer =
+                provider.getOrCreateWriter(
+                        1L, DEFAULT_SCHEMA_ID, 1024, DATA1_ROW_TYPE, compressionInfo);
+        MemoryLogRecordsArrowBuilder builder =
+                createMemoryLogRecordsArrowBuilder(0, writer, 10, 1024, LOG_MAGIC_VALUE_V3);
+        for (Object[] data : DATA1) {
+            builder.append(ChangeType.APPEND_ONLY, row(data));
+        }
+        builder.close();
+        MemoryLogRecords records = MemoryLogRecords.pointToBytesView(builder.build());
+        LogRecordBatch batch = records.batches().iterator().next();
+        // the V3 header records the codec of the Arrow IPC buffers, reading is unchanged
+        assertThat(batch.compressionType()).isEqualTo(compressionInfo.toLogCompressionType());
+        assertLogRecordsEquals(DATA1_ROW_TYPE, records, DATA1);
+    }
+
+    @Test
+    void testNoCompressionCodecBeforeV3() throws Exception {
+        ArrowWriter writer =
+                provider.getOrCreateWriter(
+                        1L, DEFAULT_SCHEMA_ID, 1024, DATA1_ROW_TYPE, DEFAULT_COMPRESSION);
+        MemoryLogRecordsArrowBuilder builder =
+                createMemoryLogRecordsArrowBuilder(0, writer, 10, 1024, LOG_MAGIC_VALUE_V2);
+        for (Object[] data : DATA1) {
+            builder.append(ChangeType.APPEND_ONLY, row(data));
+        }
+        builder.close();
+        MemoryLogRecords records = MemoryLogRecords.pointToBytesView(builder.build());
+        byte attributes =
+                records.getMemorySegment()
+                        .get(
+                                records.getPosition()
+                                        + LogRecordBatchFormat.attributeOffset(LOG_MAGIC_VALUE_V2));
+        // older magic versions don't use the codec bits
+        assertThat(attributes & LogRecordBatchFormat.COMPRESSION_CODEC_MASK).isZero();
+        assertThat(records.batches().iterator().next().compressionType())
+                .isEqualTo(LogCompressionType.NONE);
     }
 
     @ParameterizedTest
@@ -656,7 +706,13 @@ public class MemoryLogRecordsArrowBuilderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(bytes = {LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1, LOG_MAGIC_VALUE_V2})
+    @ValueSource(
+            bytes = {
+                LOG_MAGIC_VALUE_V0,
+                LOG_MAGIC_VALUE_V1,
+                LOG_MAGIC_VALUE_V2,
+                LOG_MAGIC_VALUE_V3
+            })
     void testChangeTypeVectorSpansSegments(byte recordBatchMagic) throws Exception {
         int pageSizeInBytes = 128;
         // more records than bytes in a page, so the change type vector crosses several pages

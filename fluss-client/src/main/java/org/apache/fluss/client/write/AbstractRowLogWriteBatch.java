@@ -106,6 +106,12 @@ abstract class AbstractRowLogWriteBatch<R> extends WriteBatch {
     }
 
     @Override
+    public boolean disableCompression() {
+        recordsBuilder.setCompressionEnabled(false);
+        return true;
+    }
+
+    @Override
     public boolean isClosed() {
         return recordsBuilder.isClosed();
     }

@@ -93,6 +93,19 @@ public class FetchLogResultForBucket extends ResultForBucket {
                 tableBucket, null, null, highWatermark, filteredEndOffset, -1L, ApiError.NONE);
     }
 
+    /** Returns a copy of this local fetch result with the given records. */
+    public FetchLogResultForBucket withRecords(LogRecords newRecords) {
+        checkArgument(records != null, "Only a local fetch result has records.");
+        return new FetchLogResultForBucket(
+                getTableBucket(),
+                null,
+                checkNotNull(newRecords, "records can not be null"),
+                highWatermark,
+                filteredEndOffset,
+                minRetainOffset,
+                getError());
+    }
+
     /** Creates a failed fetch result. */
     public static FetchLogResultForBucket error(TableBucket tableBucket, ApiError error) {
         return new FetchLogResultForBucket(tableBucket, null, null, -1L, -1L, -1L, error);

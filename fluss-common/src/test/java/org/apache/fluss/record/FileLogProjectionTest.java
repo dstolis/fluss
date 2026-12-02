@@ -39,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -522,6 +523,31 @@ class FileLogProjectionTest {
     }
 
     @ParameterizedTest
+    @EnumSource(ArrowCompressionType.class)
+    void testProjectKeepsStoredCompression(ArrowCompressionType configured) throws Exception {
+        // The batches are written with ZSTD, as a writer does that only knows the deprecated
+        // compression options, whatever codec the table is configured with. The projected
+        // batches keep the stored buffers, so they must be read with ZSTD.
+        FileLogRecords fileLogRecords =
+                createFileLogRecords(LOG_MAGIC_VALUE_V0, TestData.DATA1_ROW_TYPE, TestData.DATA1);
+        List<Object[]> results =
+                doProjection(
+                        1L,
+                        DEFAULT_SCHEMA_ID,
+                        new FileLogProjection(new ProjectionPushdownCache()),
+                        new ArrowCompressionInfo(
+                                configured, configured == ArrowCompressionType.ZSTD ? 3 : -1),
+                        fileLogRecords,
+                        new int[] {1},
+                        Integer.MAX_VALUE);
+        List<Object[]> expected = new ArrayList<>();
+        for (Object[] data : TestData.DATA1) {
+            expected.add(new Object[] {data[1]});
+        }
+        assertEquals(results, expected);
+    }
+
+    @ParameterizedTest
     @MethodSource("projectedFieldsArgs")
     void testProject(int[] projectedFields, byte recordBatchMagic, short schemaId)
             throws Exception {
@@ -769,8 +795,27 @@ class FileLogProjectionTest {
             int[] projectedFields,
             int fetchMaxBytes)
             throws Exception {
+        return doProjection(
+                tableId,
+                schemaId,
+                projection,
+                DEFAULT_COMPRESSION,
+                fileLogRecords,
+                projectedFields,
+                fetchMaxBytes);
+    }
+
+    private List<Object[]> doProjection(
+            long tableId,
+            int schemaId,
+            FileLogProjection projection,
+            ArrowCompressionInfo tableCompression,
+            FileLogRecords fileLogRecords,
+            int[] projectedFields,
+            int fetchMaxBytes)
+            throws Exception {
         projection.setCurrentProjection(
-                tableId, testingSchemaGetter, DEFAULT_COMPRESSION, projectedFields);
+                tableId, testingSchemaGetter, tableCompression, projectedFields);
         LogRecords project =
                 projection.project(
                         fileLogRecords.channel(), 0, fileLogRecords.sizeInBytes(), fetchMaxBytes);

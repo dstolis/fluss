@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.exception.OutOfOrderSequenceException;
 
 import java.nio.ByteBuffer;
@@ -38,6 +39,15 @@ public class LogRecordBatchFormat {
      * created by the writer or the magic lower than V2.
      */
     public static final int NO_LEADER_EPOCH = -1;
+
+    /**
+     * Attribute bits 1-3 hold the id of the {@link LogCompressionType} of a batch. Only honoured
+     * for magic V3 and later, see {@link #LOG_MAGIC_VALUE_V3}.
+     */
+    public static final byte COMPRESSION_CODEC_MASK = 0x0E;
+
+    /** The shift of {@link #COMPRESSION_CODEC_MASK} in the attributes. */
+    public static final int COMPRESSION_CODEC_SHIFT = 1;
 
     public static final int BASE_OFFSET_LENGTH = 8;
     public static final int LENGTH_LENGTH = 4;
@@ -61,6 +71,43 @@ public class LogRecordBatchFormat {
 
     // Statistics format version
     public static final byte STATISTICS_VERSION = 1;
+
+    // ----------------------------------------------------------------------------------------
+    // Format of Magic Version: V3
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * LogRecordBatch implementation for magic 3 (V3). The header has the fields and the size of the
+     * V2 header, see {@link #LOG_MAGIC_VALUE_V2}. V3 adds the Compression Codec to the attributes.
+     * Readers that only know older magics reject a V3 batch instead of reading compressed records
+     * as plain ones, which is why a compressed batch needs its own magic.
+     *
+     * <p>The Compression Codec attribute holds the id of a {@link LogCompressionType}, 0 for {@link
+     * LogCompressionType#NONE}. Its meaning depends on the log format of the batch:
+     *
+     * <ul>
+     *   <li>COMPACTED: the Records Data is one ZSTD or LZ4 frame of the codec, holding the records
+     *       exactly as an uncompressed batch stores them. There is no uncompressed-size prefix, a
+     *       reader decompresses the frame as a stream and reads RecordCount records from it.
+     *   <li>ARROW: the codec of the buffers inside the Arrow IPC body. The Records Data isn't
+     *       compressed again and readers keep decoding from the Arrow IPC metadata.
+     *   <li>INDEXED: always {@link LogCompressionType#NONE}.
+     * </ul>
+     *
+     * <p>The CRC covers the stored bytes. A reader that doesn't know the codec id must fail instead
+     * of reading the records.
+     *
+     * <p>The current attributes are given below:
+     *
+     * <pre>
+     * ---------------------------------------------------------------------
+     * |  Unused (4-7)  |  Compression Codec (1-3)  |  AppendOnly Flag (0)  |
+     * ---------------------------------------------------------------------
+     * </pre>
+     *
+     * @since 1.1
+     */
+    public static final byte LOG_MAGIC_VALUE_V3 = 3;
 
     // ----------------------------------------------------------------------------------------
     // Format of Magic Version: V2
@@ -277,6 +324,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 throw new UnsupportedOperationException("Leader epoch is not supported in V0/V1");
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_LEADER_EPOCH_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -290,6 +338,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_CRC_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_CRC_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -303,6 +352,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_SCHEMA_ID_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_SCHEMA_ID_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -316,6 +366,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_ATTRIBUTES_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_ATTRIBUTES_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -329,6 +380,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_LAST_OFFSET_DELTA_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_LAST_OFFSET_DELTA_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -342,6 +394,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_WRITE_CLIENT_ID_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_WRITE_CLIENT_ID_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -355,6 +408,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_BATCH_SEQUENCE_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_BATCH_SEQUENCE_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -368,6 +422,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_RECORDS_COUNT_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_RECORDS_COUNT_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -381,6 +436,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_RECORD_BATCH_HEADER_SIZE;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_RECORD_BATCH_HEADER_SIZE;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -399,6 +455,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_STATISTICS_LENGTH_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_STATISTICS_LENGTH_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);
@@ -417,6 +474,7 @@ public class LogRecordBatchFormat {
             case LOG_MAGIC_VALUE_V1:
                 return V1_STATISTICS_DATA_OFFSET;
             case LOG_MAGIC_VALUE_V2:
+            case LOG_MAGIC_VALUE_V3:
                 return V2_STATISTICS_DATA_OFFSET;
             default:
                 throw new IllegalArgumentException("Unsupported magic value " + magic);

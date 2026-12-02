@@ -28,6 +28,7 @@ import org.apache.fluss.exception.ScannerExpiredException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnknownScannerIdException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
@@ -35,6 +36,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.DefaultValueRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
+import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
@@ -136,6 +138,9 @@ import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
@@ -156,6 +161,7 @@ import java.util.function.Function;
 import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasCompressedBatch;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalLookup;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
@@ -200,6 +206,14 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPutKvDataFor
 /** An RPC Gateway service for tablet server. */
 public final class TabletService extends RpcServiceBase
         implements TabletServerGateway, MetadataViewProvider {
+
+    private static final Logger LOG = LoggerFactory.getLogger(TabletService.class);
+
+    /** The first PRODUCE_LOG version whose requests may carry compressed COMPACTED batches. */
+    private static final short COMPRESSED_PRODUCE_LOG_MIN_VERSION = 2;
+
+    /** The first FETCH_LOG version whose responses may carry compressed COMPACTED batches. */
+    private static final short COMPRESSED_FETCH_LOG_MIN_VERSION = 1;
 
     private final String serviceName;
     private final ReplicaManager replicaManager;
@@ -277,6 +291,13 @@ public final class TabletService extends RpcServiceBase
     @Override
     public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {
         authorizeTable(WRITE, request.getTableId());
+        if (currentSession().getApiVersion() < COMPRESSED_PRODUCE_LOG_MIN_VERSION
+                && hasCompressedBatch(request)) {
+            throw new UnsupportedVersionException(
+                    "Compressed log record batches require PRODUCE_LOG version "
+                            + COMPRESSED_PRODUCE_LOG_MIN_VERSION
+                            + " or newer.");
+        }
         long tableId = request.getTableId();
         Map<TableBucket, ProduceLogResultForBucket> routingErrors = new HashMap<>();
         collectRoutingErrors(
@@ -389,14 +410,58 @@ public final class TabletService extends RpcServiceBase
 
         CompletableFuture<FetchLogResponse> response = new CompletableFuture<>();
         FetchParams fetchParams = getFetchParams(request);
+        boolean decompress = currentSession().getApiVersion() < COMPRESSED_FETCH_LOG_MIN_VERSION;
         replicaManager.fetchLogRecords(
                 fetchParams,
                 interesting,
                 new UserContext(currentSession().getPrincipal()),
                 fetchResponseMap ->
                         response.complete(
-                                makeFetchLogResponse(fetchResponseMap, errorResponseMap)));
+                                makeFetchLogResponse(
+                                        decompress
+                                                ? decompressBatches(fetchResponseMap, interesting)
+                                                : fetchResponseMap,
+                                        errorResponseMap)));
         return response;
+    }
+
+    /**
+     * Decompresses compressed COMPACTED batches for readers on a {@code FETCH_LOG} version without
+     * compressed batches: older clients, and followers on an older version during a rolling
+     * upgrade. A bucket whose batches can't be decompressed gets an error, the other buckets of the
+     * fetch are not affected.
+     */
+    private Map<TableBucket, FetchLogResultForBucket> decompressBatches(
+            Map<TableBucket, FetchLogResultForBucket> fetchResponseMap,
+            Map<TableBucket, FetchReqInfo> fetchRequests) {
+        Map<TableBucket, FetchLogResultForBucket> result = new HashMap<>();
+        for (Map.Entry<TableBucket, FetchLogResultForBucket> entry : fetchResponseMap.entrySet()) {
+            TableBucket tableBucket = entry.getKey();
+            FetchLogResultForBucket bucketResult = entry.getValue();
+            LogRecords records = bucketResult.records();
+            if (!bucketResult.failed() && records != null && records.sizeInBytes() > 0) {
+                FetchReqInfo fetchRequest = fetchRequests.get(tableBucket);
+                int maxBytes =
+                        fetchRequest == null ? Integer.MAX_VALUE : fetchRequest.getMaxBytes();
+                try {
+                    LogRecords decompressed =
+                            replicaManager.decompressBatches(tableBucket, records, maxBytes);
+                    if (decompressed != records) {
+                        bucketResult = bucketResult.withRecords(decompressed);
+                    }
+                } catch (Exception e) {
+                    LOG.warn(
+                            "Failed to decompress the log record batches of bucket {} for a "
+                                    + "reader without compressed batches.",
+                            tableBucket,
+                            e);
+                    bucketResult =
+                            FetchLogResultForBucket.error(tableBucket, ApiError.fromThrowable(e));
+                }
+            }
+            result.put(tableBucket, bucketResult);
+        }
+        return result;
     }
 
     private static FetchParams getFetchParams(FetchLogRequest request) {

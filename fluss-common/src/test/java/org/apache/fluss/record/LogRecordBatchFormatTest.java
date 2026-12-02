@@ -104,4 +104,29 @@ public class LogRecordBatchFormatTest {
         assertThat(statisticsDataOffset(magic)).isEqualTo(56);
         assertThat(recordBatchHeaderSize(magic)).isEqualTo(56);
     }
+
+    @Test
+    void testLogRecordBatchFormatForMagicV3() {
+        // the V3 header has the layout of the V2 header
+        byte v2 = (byte) 2;
+        byte v3 = (byte) 3;
+        assertThat(leaderEpochOffset(v3)).isEqualTo(leaderEpochOffset(v2));
+        assertThat(crcOffset(v3)).isEqualTo(crcOffset(v2));
+        assertThat(schemaIdOffset(v3)).isEqualTo(schemaIdOffset(v2));
+        assertThat(attributeOffset(v3)).isEqualTo(attributeOffset(v2));
+        assertThat(lastOffsetDeltaOffset(v3)).isEqualTo(lastOffsetDeltaOffset(v2));
+        assertThat(writeClientIdOffset(v3)).isEqualTo(writeClientIdOffset(v2));
+        assertThat(batchSequenceOffset(v3)).isEqualTo(batchSequenceOffset(v2));
+        assertThat(recordsCountOffset(v3)).isEqualTo(recordsCountOffset(v2));
+        assertThat(statisticsLengthOffset(v3)).isEqualTo(statisticsLengthOffset(v2));
+        assertThat(statisticsDataOffset(v3)).isEqualTo(statisticsDataOffset(v2));
+        assertThat(recordBatchHeaderSize(v3)).isEqualTo(56);
+        // V3 adds the compression codec in attribute bits 1-3, next to the AppendOnly flag
+        assertThat(LogRecordBatchFormat.COMPRESSION_CODEC_MASK).isEqualTo((byte) 0x0E);
+        assertThat(LogRecordBatchFormat.COMPRESSION_CODEC_SHIFT).isEqualTo(1);
+        assertThat(
+                        LogRecordBatchFormat.COMPRESSION_CODEC_MASK
+                                & DefaultLogRecordBatch.APPEND_ONLY_FLAG_MASK)
+                .isZero();
+    }
 }

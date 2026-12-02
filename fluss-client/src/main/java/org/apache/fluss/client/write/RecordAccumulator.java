@@ -446,8 +446,18 @@ public final class RecordAccumulator {
         return batches;
     }
 
-    /** Re-enqueue a batch unless it was completed concurrently. */
+    /** Re-enqueue a batch for a retry unless it was completed concurrently. */
     public boolean reEnqueue(ReadyWriteBatch readyWriteBatch) {
+        return reEnqueue(readyWriteBatch, true);
+    }
+
+    /**
+     * Re-enqueue a batch unless it was completed concurrently.
+     *
+     * @param retry whether the batch was sent and failed. A batch that never left the client goes
+     *     back with retry false, which doesn't use up one of its attempts.
+     */
+    public boolean reEnqueue(ReadyWriteBatch readyWriteBatch, boolean retry) {
         WriteBatch batch = readyWriteBatch.writeBatch();
         Deque<WriteBatch> deque =
                 getDequeOrThrow(readyWriteBatch.tableBucket(), batch.physicalTablePath());
@@ -455,7 +465,9 @@ public final class RecordAccumulator {
             if (batch.isDone()) {
                 return false;
             }
-            batch.reEnqueued();
+            if (retry) {
+                batch.reEnqueued();
+            }
             if (idempotenceManager.idempotenceEnabled()) {
                 insertInSequenceOrder(deque, batch, readyWriteBatch.tableBucket());
             } else {
@@ -1168,7 +1180,8 @@ public final class RecordAccumulator {
                         writeLimit,
                         outputView,
                         isHistoricalPartition,
-                        clock.milliseconds());
+                        clock.milliseconds(),
+                        tableInfo.getTableConfig().getLogCompressionInfo());
 
             case INDEXED_LOG:
                 return new IndexedLogWriteBatch(

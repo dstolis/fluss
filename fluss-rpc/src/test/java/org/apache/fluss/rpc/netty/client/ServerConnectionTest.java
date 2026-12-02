@@ -20,11 +20,13 @@ package org.apache.fluss.rpc.netty.client;
 import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.exception.DisconnectException;
 import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.RetriableAuthenticationException;
+import org.apache.fluss.exception.UnsupportedCompressionException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.Metric;
@@ -33,6 +35,7 @@ import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.metrics.util.NOPMetricsGroup;
+import org.apache.fluss.record.LogRecordBatchFormat;
 import org.apache.fluss.rpc.TestingGatewayService;
 import org.apache.fluss.rpc.TestingTabletGatewayService;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
@@ -102,6 +105,8 @@ import static org.apache.fluss.metrics.MetricNames.CLIENT_REQUEST_LATENCY_MS_AVG
 import static org.apache.fluss.metrics.MetricNames.CLIENT_REQUEST_LATENCY_MS_MAX;
 import static org.apache.fluss.metrics.MetricNames.CLIENT_RESPONSES_RATE_AVG;
 import static org.apache.fluss.metrics.MetricNames.CLIENT_RESPONSES_RATE_TOTAL;
+import static org.apache.fluss.record.LogRecordBatchFormat.COMPRESSION_CODEC_SHIFT;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.apache.fluss.rpc.netty.NettyUtils.getClientSocketChannelClass;
 import static org.apache.fluss.rpc.netty.NettyUtils.newEventLoopGroup;
 import static org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat.DELETED_TABLE_ID;
@@ -477,6 +482,58 @@ public class ServerConnectionTest {
         } finally {
             connection.close().get();
         }
+    }
+
+    @Test
+    void testRejectCompressedBatchesForOldServer() throws Exception {
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            byte zstd = (byte) (LogCompressionType.ZSTD.id() << COMPRESSION_CODEC_SHIFT);
+            // uncompressed batches of any magic don't need PRODUCE_LOG version 2
+            connection.validateVersionCompatibility(
+                    ApiKeys.PRODUCE_LOG,
+                    (short) 1,
+                    produceLogRequestWithHeader((byte) 0, (byte) 0));
+            connection.validateVersionCompatibility(
+                    ApiKeys.PRODUCE_LOG,
+                    (short) 1,
+                    produceLogRequestWithHeader(LOG_MAGIC_VALUE_V3, (byte) 0));
+            connection.validateVersionCompatibility(
+                    ApiKeys.PRODUCE_LOG,
+                    (short) 2,
+                    produceLogRequestWithHeader(LOG_MAGIC_VALUE_V3, zstd));
+
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.PRODUCE_LOG,
+                                            (short) 1,
+                                            produceLogRequestWithHeader(LOG_MAGIC_VALUE_V3, zstd)))
+                    .isInstanceOf(UnsupportedCompressionException.class)
+                    .hasMessageContaining("require PRODUCE_LOG version 2 or newer")
+                    .hasMessageContaining("negotiated version 1");
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    private static ProduceLogRequest produceLogRequestWithHeader(byte magic, byte attributes) {
+        byte[] header = new byte[LogRecordBatchFormat.recordBatchHeaderSize(LOG_MAGIC_VALUE_V3)];
+        header[LogRecordBatchFormat.MAGIC_OFFSET] = magic;
+        header[LogRecordBatchFormat.attributeOffset(LOG_MAGIC_VALUE_V3)] = attributes;
+        ProduceLogRequest request =
+                new ProduceLogRequest().setAcks(1).setTableId(1L).setTimeoutMs(1000);
+        request.addBucketsReq().setBucketId(0).setRecords(header);
+        return request;
     }
 
     @Test

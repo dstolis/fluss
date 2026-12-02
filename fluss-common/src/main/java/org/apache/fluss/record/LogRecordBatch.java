@@ -18,6 +18,8 @@
 package org.apache.fluss.record;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.compression.LogCompressionType;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.types.RowType;
@@ -138,6 +140,16 @@ public interface LogRecordBatch {
      * @return batch base sequence
      */
     int batchSequence();
+
+    /**
+     * The compression codec of this batch, {@link LogCompressionType#NONE} for batches of magic
+     * lower than V3.
+     *
+     * @throws CorruptMessageException if the codec id is unknown
+     */
+    default LogCompressionType compressionType() {
+        return LogCompressionType.NONE;
+    }
 
     /**
      * Get leader epoch of this bucket for this log record batch.

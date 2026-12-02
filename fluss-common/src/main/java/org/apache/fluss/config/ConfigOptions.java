@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.docs.ConfigOverrideDefault;
 import org.apache.fluss.compression.ArrowCompressionType;
+import org.apache.fluss.compression.LogCompressionType;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
@@ -2148,21 +2149,61 @@ public class ConfigOptions {
                             "The format of the log records in log store. The default value is `arrow`. "
                                     + "The supported formats are `arrow`, `indexed` and `compacted`.");
 
+    public static final ConfigOption<LogCompressionType> TABLE_LOG_COMPRESSION_TYPE =
+            key("table.log.compression.type")
+                    .enumType(LogCompressionType.class)
+                    .noDefaultValue()
+                    .withDescription(
+                            "The compression type of the log record batches. The candidate compression type is "
+                                    + Arrays.toString(LogCompressionType.values())
+                                    + ". When not set, the default is `ZSTD` for the `ARROW` log format "
+                                    + "(or the value of the deprecated `table.log.arrow.compression.type`) "
+                                    + "and `NONE` for the `COMPACTED` and `INDEXED` log formats. "
+                                    + "`INDEXED` tables only support `NONE`. A `COMPACTED` table compresses "
+                                    + "each batch as a whole. Clients that don't support compressed `COMPACTED` "
+                                    + "batches receive them decompressed by the tablet server, which costs "
+                                    + "server CPU, so upgrade clients that read such tables. "
+                                    + "This option can only be configured when creating a table.");
+
+    public static final ConfigOption<Integer> TABLE_LOG_COMPRESSION_ZSTD_LEVEL =
+            key("table.log.compression.zstd.level")
+                    .intType()
+                    .defaultValue(3)
+                    .withDescription(
+                            "The compression level of ZSTD for the log record batches if the compression "
+                                    + "type is `ZSTD`. The valid range is 1 to 22. For `ARROW` tables the "
+                                    + "deprecated `table.log.arrow.compression.zstd.level` is used when this "
+                                    + "option is not set.");
+
+    /**
+     * The compression type of ARROW log batches.
+     *
+     * @deprecated use {@link #TABLE_LOG_COMPRESSION_TYPE}, which applies to every log format.
+     */
+    @Deprecated
     public static final ConfigOption<ArrowCompressionType> TABLE_LOG_ARROW_COMPRESSION_TYPE =
             key("table.log.arrow.compression.type")
                     .enumType(ArrowCompressionType.class)
                     .defaultValue(ArrowCompressionType.ZSTD)
                     .withDescription(
-                            "The compression type of the log records if the log format is set to `ARROW`. "
+                            "Deprecated, use `table.log.compression.type` instead. "
+                                    + "The compression type of the log records if the log format is set to `ARROW`. "
                                     + "The candidate compression type is "
                                     + Arrays.toString(ArrowCompressionType.values()));
 
+    /**
+     * The ZSTD level of ARROW log batches.
+     *
+     * @deprecated use {@link #TABLE_LOG_COMPRESSION_ZSTD_LEVEL}, which applies to every log format.
+     */
+    @Deprecated
     public static final ConfigOption<Integer> TABLE_LOG_ARROW_COMPRESSION_ZSTD_LEVEL =
             key("table.log.arrow.compression.zstd.level")
                     .intType()
                     .defaultValue(3)
                     .withDescription(
-                            "The compression level of ZSTD for the log records if the log format is set to `ARROW` "
+                            "Deprecated, use `table.log.compression.zstd.level` instead. "
+                                    + "The compression level of ZSTD for the log records if the log format is set to `ARROW` "
                                     + "and the compression type is set to `ZSTD`. The valid range is 1 to 22.");
 
     public static final ConfigOption<KvFormat> TABLE_KV_FORMAT =

@@ -31,6 +31,7 @@ import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedCompressionException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
@@ -58,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeProduceLogRequest;
@@ -77,6 +79,9 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  */
 public class Sender implements Runnable {
     private static final Logger LOG = LoggerFactory.getLogger(Sender.class);
+
+    /** How long batches for a tablet server without compressed batches are sent uncompressed. */
+    private static final long COMPRESSION_RETRY_INTERVAL_MS = 60_000L;
 
     /** the record accumulator that batches records. */
     private final RecordAccumulator accumulator;
@@ -101,6 +106,13 @@ public class Sender implements Runnable {
 
     /** The first fatal error that requires the sender thread to abort all incomplete batches. */
     private final AtomicReference<Throwable> fatalError = new AtomicReference<>();
+
+    /**
+     * Tablet servers that rejected compressed batches, with the time until which batches for them
+     * are built uncompressed. After that compression is tried again, which is how the writer
+     * notices that the server was upgraded.
+     */
+    private final Map<Integer, Long> uncompressedServers = new ConcurrentHashMap<>();
 
     private final Object wakeupLock = new Object();
     private boolean wakeup;
@@ -370,11 +382,19 @@ public class Sender implements Runnable {
     }
 
     private void reEnqueueBatch(ReadyWriteBatch readyWriteBatch) {
-        boolean reEnqueued = accumulator.reEnqueue(readyWriteBatch);
+        reEnqueueBatch(readyWriteBatch, true);
+    }
+
+    /**
+     * @param retry whether the batch was sent and failed; false for a batch that never left the
+     *     client, which uses up no attempt and is no retry in the metrics.
+     */
+    private void reEnqueueBatch(ReadyWriteBatch readyWriteBatch, boolean retry) {
+        boolean reEnqueued = accumulator.reEnqueue(readyWriteBatch, retry);
         maybeRemoveFromInflightBatches(readyWriteBatch);
 
         wakeup();
-        if (reEnqueued) {
+        if (reEnqueued && retry) {
             // metrics for retry record count.
             writerMetricGroup
                     .recordsRetryTotal()
@@ -479,7 +499,8 @@ public class Sender implements Runnable {
         } else {
             writeBatchByTable.forEach(
                     (tableId, writeBatches) ->
-                            sendWriteRequestsForTable(gateway, tableId, acks, writeBatches));
+                            sendWriteRequestsForTable(
+                                    gateway, destination, tableId, acks, writeBatches));
         }
     }
 
@@ -492,6 +513,7 @@ public class Sender implements Runnable {
      */
     private void sendWriteRequestsForTable(
             TabletServerGateway gateway,
+            int destination,
             long tableId,
             short acks,
             List<ReadyWriteBatch> writeBatches) {
@@ -507,12 +529,13 @@ public class Sender implements Runnable {
             }
         }
 
-        sendBatchesInRequest(gateway, tableId, acks, logBatches, normalBatches);
-        sendBatchesInRequest(gateway, tableId, acks, logBatches, historicalBatches);
+        sendBatchesInRequest(gateway, destination, tableId, acks, logBatches, normalBatches);
+        sendBatchesInRequest(gateway, destination, tableId, acks, logBatches, historicalBatches);
     }
 
     private void sendBatchesInRequest(
             TabletServerGateway gateway,
+            int destination,
             long tableId,
             short acks,
             boolean logBatches,
@@ -522,8 +545,16 @@ public class Sender implements Runnable {
         }
         try {
             if (logBatches) {
+                if (sendsUncompressed(destination)) {
+                    // build the batches uncompressed right away, instead of compressing them for
+                    // a request that the connection has to reject
+                    for (ReadyWriteBatch batch : writeBatches) {
+                        batch.writeBatch().disableCompression();
+                    }
+                }
                 sendProduceLogRequestAndHandleResponse(
                         gateway,
+                        destination,
                         makeProduceLogRequest(tableId, acks, maxRequestTimeoutMs, writeBatches),
                         tableId,
                         writeBatches);
@@ -536,7 +567,7 @@ public class Sender implements Runnable {
             }
         } catch (Exception e) {
             // A synchronous failure belongs only to the batches in this individual RPC.
-            handleWriteRequestException(e, writeBatches);
+            handleWriteRequestException(e, writeBatches, destination);
         }
     }
 
@@ -573,6 +604,7 @@ public class Sender implements Runnable {
 
     private void sendProduceLogRequestAndHandleResponse(
             TabletServerGateway gateway,
+            int destination,
             ProduceLogRequest request,
             long tableId,
             List<ReadyWriteBatch> writeBatches) {
@@ -584,7 +616,7 @@ public class Sender implements Runnable {
                             writerMetricGroup.setSendLatencyInMs(
                                     System.currentTimeMillis() - startTime);
                             if (e != null) {
-                                handleWriteRequestException(e, writeBatches);
+                                handleWriteRequestException(e, writeBatches, destination);
                             } else {
                                 handleProduceLogResponse(
                                         produceLogResponse, tableId, writeBatchesByKey);
@@ -695,6 +727,72 @@ public class Sender implements Runnable {
         if (eligibilityAdvanced) {
             wakeup();
         }
+    }
+
+    private void handleWriteRequestException(
+            Throwable t, List<ReadyWriteBatch> writeBatches, int destination) {
+        Throwable cause = Errors.maybeUnwrapException(t);
+        if (cause instanceof UnsupportedCompressionException) {
+            sendUncompressed(destination, (UnsupportedCompressionException) cause, writeBatches);
+            return;
+        }
+        handleWriteRequestException(t, writeBatches);
+    }
+
+    /**
+     * Handles a request that the connection rejected before sending it, because the tablet server
+     * is on a version without compressed batches, e.g. during a rolling upgrade. The batches go
+     * back to the accumulator and are built uncompressed. The server never saw them, so this is no
+     * retry.
+     */
+    private void sendUncompressed(
+            int destination,
+            UnsupportedCompressionException cause,
+            List<ReadyWriteBatch> writeBatches) {
+        Long previous =
+                uncompressedServers.put(
+                        destination, System.currentTimeMillis() + COMPRESSION_RETRY_INTERVAL_MS);
+        if (previous == null) {
+            LOG.info(
+                    "Sending log record batches for tablet server {} uncompressed: {}",
+                    destination,
+                    cause.getMessage());
+        } else {
+            LOG.debug(
+                    "Tablet server {} still doesn't support compressed batches: {}",
+                    destination,
+                    cause.getMessage());
+        }
+        for (ReadyWriteBatch batch : writeBatches) {
+            WriteBatch writeBatch = batch.writeBatch();
+            if (!writeBatch.disableCompression()) {
+                // The codec can't be taken out of this batch, sending it again would be rejected
+                // again.
+                failBatch(batch, cause, true);
+            } else if (idempotenceManager.idempotenceEnabled()
+                    && writeBatch.hasBatchSequence()
+                    && !idempotenceManager.hasWriterId(writeBatch.writerId())) {
+                failBatch(
+                        batch,
+                        Errors.UNKNOWN_WRITER_ID_EXCEPTION.exception(
+                                String.format(
+                                        "Attempted to send a batch again but the writer id has changed from %s "
+                                                + "to %s in the mean time. This batch will be dropped.",
+                                        writeBatch.writerId(), idempotenceManager.writerId())),
+                        false);
+            } else {
+                reEnqueueBatch(batch, false);
+            }
+        }
+    }
+
+    /**
+     * Whether batches for the tablet server are built uncompressed, because it rejected compressed
+     * batches a short while ago.
+     */
+    private boolean sendsUncompressed(int destination) {
+        Long until = uncompressedServers.get(destination);
+        return until != null && System.currentTimeMillis() < until;
     }
 
     private void handleWriteRequestException(Throwable t, List<ReadyWriteBatch> writeBatches) {
