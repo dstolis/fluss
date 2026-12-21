@@ -30,6 +30,7 @@ import java.util.Collections;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V3;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 
 /** Tests for {@link org.apache.fluss.server.log.FetchParams}. */
@@ -118,16 +119,17 @@ class FetchParamsTest {
     }
 
     @Test
-    void testReaderIsComparedWithTheLevelAppliedAtReadTime() {
+    void testOnlyReadersBelowTheLatestFormatGetTheirBatchesChecked() {
         FetchParams fetchParams = new FetchParamsBuilder(-1, 100).build();
-        // without a reader level, for example for internal reads, nothing is converted
-        assertThat(fetchParams.readerIsBelow(3)).isFalse();
+        // without a reader magic, for example for internal reads, nothing is checked
+        assertThat(fetchParams.readerCannotReadEveryFormat()).isFalse();
 
-        // a reader of batches up to V2 reads every batch as stored at level 2, and the same
-        // fetch, read again from the purgatory after a raise, gets converted batches
+        // a reader of batches up to V2 can't read V3, whatever level this server has applied
         fetchParams.setReaderMaxBatchMagic(LOG_MAGIC_VALUE_V2);
-        assertThat(fetchParams.readerIsBelow(2)).isFalse();
-        assertThat(fetchParams.readerIsBelow(3)).isTrue();
+        assertThat(fetchParams.readerCannotReadEveryFormat()).isTrue();
         assertThat(fetchParams.readerMaxBatchMagic()).isEqualTo(LOG_MAGIC_VALUE_V2);
+
+        fetchParams.setReaderMaxBatchMagic(LOG_MAGIC_VALUE_V3);
+        assertThat(fetchParams.readerCannotReadEveryFormat()).isFalse();
     }
 }

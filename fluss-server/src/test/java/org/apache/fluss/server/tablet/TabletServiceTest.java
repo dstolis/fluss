@@ -27,6 +27,8 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.record.LogRecordBatch;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.ValueDecoder;
@@ -34,6 +36,8 @@ import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
+import org.apache.fluss.rpc.messages.LimitScanRequest;
+import org.apache.fluss.rpc.messages.LimitScanResponse;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiKeys;
@@ -42,6 +46,7 @@ import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
@@ -67,6 +72,11 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
+import static org.apache.fluss.record.TestData.DATA1;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.rpc.protocol.feature.ClusterFeature.LOG_RECORD_BATCH_VERSION;
+import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsV3;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -250,6 +260,40 @@ class TabletServiceTest extends ReplicaTestBase {
                 service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 20L));
         assertCommitResult(next, Errors.NONE);
         assertStoredOffset(GROUP_ID, 20L);
+    }
+
+    /**
+     * A replica that has not applied level 3 can hold V3 batches it copied as a follower. A reader
+     * whose LIMIT_SCAN version reads batches only up to V2 must still get them converted.
+     */
+    @Test
+    void testLimitScanV0GetsV3BatchesOfAReplicaBelowLevel3Converted() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 1);
+        makeLogTableAsLeader(tb.getBucket());
+        assertThat(replicaManager.getClusterFeatures().levels().level(LOG_RECORD_BATCH_VERSION))
+                .isEqualTo(2);
+        LogTablet log = replicaManager.getReplicaOrException(tb).getLogTablet();
+        log.appendAsFollower(genMemoryLogRecordsV3(DATA1, 1L, (short) 0, 0, false, 0L));
+        log.updateHighWatermark(log.localLogEndOffset());
+
+        // the session of the service negotiated LIMIT_SCAN v0, which reads batches up to V2
+        LimitScanResponse response =
+                createService()
+                        .limitScan(
+                                new LimitScanRequest()
+                                        .setTableId(tb.getTableId())
+                                        .setBucketId(tb.getBucket())
+                                        .setLimit(DATA1.size()))
+                        .get();
+        assertThat(response.hasErrorCode()).isFalse();
+        int records = 0;
+        for (LogRecordBatch batch :
+                MemoryLogRecords.pointToBytes(response.getRecords()).batches()) {
+            batch.ensureValid();
+            assertThat(batch.magic()).isEqualTo(LOG_MAGIC_VALUE_V2);
+            records += batch.getRecordCount();
+        }
+        assertThat(records).isEqualTo(DATA1.size());
     }
 
     private TabletService createInitializedService() throws Exception {

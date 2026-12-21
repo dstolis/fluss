@@ -30,6 +30,8 @@ import javax.annotation.Nullable;
 import java.util.Map;
 import java.util.Objects;
 
+import static org.apache.fluss.rpc.protocol.feature.ClusterFeature.LOG_RECORD_BATCH_VERSION;
+
 /** Fetch data params. */
 public final class FetchParams {
     /** Value -2L means we will fetch from log start offset. */
@@ -219,21 +221,25 @@ public final class FetchParams {
     }
 
     /**
-     * Sets the highest batch magic the reader's {@code FETCH_LOG} version can read. Whether that
-     * matters is decided at each read of the fetch against the level the server has applied, also
-     * when a delayed fetch reads again after a raise: a client then gets the batches above it
-     * converted, and a follower is refused, as replicas must copy the original batches.
+     * Sets the highest batch magic the reader's {@code FETCH_LOG} version can read. A reader whose
+     * version can't read every format this release stores gets the returned batches checked: a
+     * client gets the batches above its magic converted, and a follower is refused, as replicas
+     * must copy the original batches. The batches decide, not the level this server has applied: a
+     * server that has not applied a raise yet may already hold batches written at the new level,
+     * for example after it became leader, or in remote segments.
      */
     public void setReaderMaxBatchMagic(byte readerMaxBatchMagic) {
         this.readerMaxBatchMagic = readerMaxBatchMagic;
     }
 
     /**
-     * Whether the reader may get batches it cannot read, because the given finalized level of the
-     * log record batch version allows batches above {@link #readerMaxBatchMagic()}.
+     * Whether the reader can't read every log record batch format this release stores, so the
+     * batches it gets must be checked. This depends on the release, not on the level of {@code
+     * log.record-batch.version} this server has applied: a server can hold batches above its
+     * applied level, for example a leader that took over before it applied a raise.
      */
-    public boolean readerIsBelow(int finalizedBatchLevel) {
-        return readerMaxBatchMagic < finalizedBatchLevel;
+    public boolean readerCannotReadEveryFormat() {
+        return readerMaxBatchMagic < LOG_RECORD_BATCH_VERSION.latestLevel();
     }
 
     /** The highest batch magic the reader can read. */

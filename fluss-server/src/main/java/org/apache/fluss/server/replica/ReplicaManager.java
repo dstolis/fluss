@@ -54,7 +54,6 @@ import org.apache.fluss.plugin.PluginManager;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KeyRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
-import org.apache.fluss.record.LogRecordBatchConverter;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
@@ -108,7 +107,6 @@ import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogReadInfo;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
-import org.apache.fluss.server.log.remote.RemoteLogCompatCopies;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.TableMetadata;
@@ -174,7 +172,6 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
-import static org.apache.fluss.rpc.protocol.feature.ClusterFeature.LOG_RECORD_BATCH_VERSION;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
 import static org.apache.fluss.server.TabletManagerBase.getSchemaInfo;
 import static org.apache.fluss.server.TabletManagerBase.getTableRegistration;
@@ -186,9 +183,6 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 /** A manager for replica. */
 public class ReplicaManager implements ServerReconfigurable {
     private static final Logger LOG = LoggerFactory.getLogger(ReplicaManager.class);
-
-    /** The minimum time between two logged refusals of followers below the finalized level. */
-    private static final long FOLLOWER_REFUSAL_LOG_INTERVAL_MS = 60_000L;
 
     public static final String HIGH_WATERMARK_CHECKPOINT_FILE_NAME = "high-watermark-checkpoint";
 
@@ -251,7 +245,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
     // remote log manager for remote log storage.
     private final RemoteLogManager remoteLogManager;
-    private final OldReaderRemoteFetcher oldReaderRemoteFetcher;
+    private final OldReaderReads oldReaderReads;
 
     // for metrics
     private final TabletServerMetricGroup serverMetricGroup;
@@ -259,9 +253,6 @@ public class ReplicaManager implements ServerReconfigurable {
     private final String internalListenerName;
 
     private final Clock clock;
-
-    /** When a refused fetch was last logged, see refuseFollowerBelowLevel. */
-    private volatile long lastFollowerRefusalLogMs = Long.MIN_VALUE / 2;
 
     private final ScannerManager scannerManager;
 
@@ -387,8 +378,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 DefaultSnapshotContext.create(
                         zkClient, completedKvSnapshotCommitter, kvSnapshotResource, conf);
         this.remoteLogManager = remoteLogManager;
-        this.oldReaderRemoteFetcher =
-                new OldReaderRemoteFetcher(remoteLogManager, new RemoteLogCompatCopies());
+        this.oldReaderReads = new OldReaderReads(remoteLogManager, clock);
         this.serverMetricGroup = serverMetricGroup;
         this.userMetrics = userMetrics;
         this.clock = clock;
@@ -1848,13 +1838,6 @@ public class ReplicaManager implements ServerReconfigurable {
             @Nullable UserContext userContext) {
         Map<TableBucket, LogReadResult> logReadResult = new HashMap<>();
         boolean isFromFollower = fetchParams.isFromFollower();
-        // Decided at every read, not when the fetch arrived: a delayed fetch reads again after a
-        // raise may have let V3 batches in.
-        boolean readerIsBelowLevel =
-                fetchParams.readerIsBelow(clusterFeatures.levels().level(LOG_RECORD_BATCH_VERSION));
-        if (isFromFollower && readerIsBelowLevel) {
-            return refuseFollowerBelowLevel(fetchParams, bucketFetchInfo);
-        }
         int limitBytes = fetchParams.maxFetchBytes();
         for (Map.Entry<TableBucket, FetchReqInfo> entry : bucketFetchInfo.entrySet()) {
             TableBucket tb = entry.getKey();
@@ -1894,15 +1877,13 @@ public class ReplicaManager implements ServerReconfigurable {
                 if (fetchParams.isRemoteFirstClientFetch()) {
                     FetchLogResultForBucket remoteFirstFetchResult =
                             tryFetchRemoteFirst(replica, fetchOffset);
-                    if (remoteFirstFetchResult != null && readerIsBelowLevel) {
+                    if (remoteFirstFetchResult != null) {
                         remoteFirstFetchResult =
-                                oldReaderRemoteFetcher.fetch(
+                                oldReaderReads.remote(
                                         replica,
                                         remoteFirstFetchResult,
                                         adjustedMaxBytes,
                                         fetchParams);
-                    }
-                    if (remoteFirstFetchResult != null) {
                         logReadResult.put(
                                 tb,
                                 new LogReadResult(
@@ -1922,12 +1903,8 @@ public class ReplicaManager implements ServerReconfigurable {
                     fetchParams.markReadOneMessage();
                 }
                 limitBytes = Math.max(0, limitBytes - recordBatchSize);
-                LogRecords records = fetchedData.getRecords();
-                if (readerIsBelowLevel) {
-                    records =
-                            LogRecordBatchConverter.convert(
-                                    records, fetchParams.readerMaxBatchMagic());
-                }
+                LogRecords records =
+                        oldReaderReads.local(fetchParams, tb, fetchedData.getRecords());
                 FetchLogResultForBucket fetchLogResult =
                         FetchLogResultForBucket.records(
                                 tb,
@@ -1963,12 +1940,12 @@ public class ReplicaManager implements ServerReconfigurable {
 
                 FetchLogResultForBucket result;
                 if (replica != null && e instanceof LogOffsetOutOfRangeException) {
-                    result = handleFetchOutOfRangeException(replica, fetchOffset, e);
-                    if (readerIsBelowLevel) {
-                        result =
-                                oldReaderRemoteFetcher.fetch(
-                                        replica, result, adjustedMaxBytes, fetchParams);
-                    }
+                    result =
+                            oldReaderReads.remote(
+                                    replica,
+                                    handleFetchOutOfRangeException(replica, fetchOffset, e),
+                                    adjustedMaxBytes,
+                                    fetchParams);
                 } else {
                     result = FetchLogResultForBucket.error(tb, ApiError.fromThrowable(e));
                 }
@@ -1977,45 +1954,6 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         }
         return logReadResult;
-    }
-
-    /**
-     * Refuses a follower whose {@code FETCH_LOG} version cannot read the batches the applied level
-     * allows, such as a tablet server of an older version admitted by an older coordinator. A
-     * follower must copy the original batches, so it can't get converted ones; it stays out of the
-     * ISR until it is upgraded.
-     */
-    private Map<TableBucket, LogReadResult> refuseFollowerBelowLevel(
-            FetchParams fetchParams, Map<TableBucket, FetchReqInfo> bucketFetchInfo) {
-        UnsupportedVersionException error =
-                new UnsupportedVersionException(
-                        String.format(
-                                "Follower %s reads log record batches up to magic %s, but the "
-                                        + "cluster finalized %s. Upgrade the follower.",
-                                fetchParams.replicaId(),
-                                fetchParams.readerMaxBatchMagic(),
-                                clusterFeatures.levels()));
-        // the follower retries at once, so only log the first refusal of every interval
-        long now = clock.milliseconds();
-        long lastLogged = lastFollowerRefusalLogMs;
-        if (now - lastLogged >= FOLLOWER_REFUSAL_LOG_INTERVAL_MS) {
-            lastFollowerRefusalLogMs = now;
-            LOG.warn(
-                    "Refusing fetches of followers below the finalized level, logged at most "
-                            + "once a minute: {}",
-                    error.getMessage());
-        } else {
-            LOG.debug("Refusing a fetch: {}", error.getMessage());
-        }
-        Map<TableBucket, LogReadResult> results = new HashMap<>();
-        for (TableBucket tb : bucketFetchInfo.keySet()) {
-            results.put(
-                    tb,
-                    new LogReadResult(
-                            FetchLogResultForBucket.error(tb, ApiError.fromThrowable(error)),
-                            LogOffsetMetadata.UNKNOWN_OFFSET_METADATA));
-        }
-        return results;
     }
 
     private @Nullable FetchLogResultForBucket tryFetchRemoteFirst(
@@ -2841,7 +2779,7 @@ public class ReplicaManager implements ServerReconfigurable {
         replicaFetcherManager.shutdown();
         delayedWriteManager.shutdown();
         delayedFetchLogManager.shutdown();
-        oldReaderRemoteFetcher.close();
+        oldReaderReads.close();
 
         // Checkpoint highWatermark.
         checkpointHighWatermarks();

@@ -494,21 +494,21 @@ public final class TabletService extends RpcServiceBase
         return ApiFeatureContracts.maxLevel(api, apiVersion, LOG_RECORD_BATCH_VERSION);
     }
 
-    /** Converts the log record batches of a limit scan the reader's version cannot read. */
-    private LimitScanResultForBucket convertForReader(
+    /**
+     * Converts the log record batches of a limit scan the reader's version cannot read. The batches
+     * decide, not the level this server has applied, as a leader that took over before it applied a
+     * raise holds the batches the old leader accepted.
+     */
+    private static LimitScanResultForBucket convertForReader(
             LimitScanResultForBucket result, int readableLevel) {
         if (result.failed()
                 || result.getRecords() == null
-                || finalizedFeatures().level(LOG_RECORD_BATCH_VERSION) <= readableLevel) {
+                || readableLevel >= LOG_RECORD_BATCH_VERSION.latestLevel()) {
             return result;
         }
         return new LimitScanResultForBucket(
                 result.getTableBucket(),
                 LogRecordBatchConverter.convert(result.getRecords(), (byte) readableLevel));
-    }
-
-    private ClusterFeatureLevels finalizedFeatures() {
-        return replicaManager.getClusterFeatures().levels();
     }
 
     private static FetchParams getFetchParams(FetchLogRequest request) {
