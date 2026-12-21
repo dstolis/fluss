@@ -141,7 +141,7 @@ class RemoteLogSegmentReadUtilsTest {
     }
 
     @Test
-    void testCopyConvertedBatchesRewritesNewerBatchesAsV0() throws Exception {
+    void testCopyConvertedBatchesRewritesNewerBatchesAsV2() throws Exception {
         // a V0 batch with offsets 0-9 followed by the four V3 batches, moved to start at 10
         ByteArrayOutputStream mixed = new ByteArrayOutputStream();
         byte[] v0 = toBytes(genMemoryLogRecordsByObject(DATA1));
@@ -170,9 +170,17 @@ class RemoteLogSegmentReadUtilsTest {
         byte[] copy = out.toByteArray();
         assertThat(written).isEqualTo(copy.length);
         assertThat(baseOffsets(copy)).containsExactly(0L, 10L, 13L, 16L, 19L);
+        List<Byte> magics = new ArrayList<>();
         for (LogRecordBatch batch : MemoryLogRecords.pointToBytes(copy).batches()) {
-            assertThat(batch.magic()).isEqualTo(LogRecordBatchFormat.LOG_MAGIC_VALUE_V0);
+            magics.add(batch.magic());
         }
+        assertThat(magics)
+                .containsExactly(
+                        LogRecordBatchFormat.LOG_MAGIC_VALUE_V0,
+                        LogRecordBatchFormat.LOG_MAGIC_VALUE_V2,
+                        LogRecordBatchFormat.LOG_MAGIC_VALUE_V2,
+                        LogRecordBatchFormat.LOG_MAGIC_VALUE_V2,
+                        LogRecordBatchFormat.LOG_MAGIC_VALUE_V2);
         // the V0 batch is copied as stored
         assertThat(Arrays.copyOf(copy, v0.length)).isEqualTo(v0);
     }
