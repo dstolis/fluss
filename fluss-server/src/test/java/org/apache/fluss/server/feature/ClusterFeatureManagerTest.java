@@ -97,6 +97,41 @@ class ClusterFeatureManagerTest {
     }
 
     @Test
+    void testClusterWithoutDatabaseStartsAtTheBaselinesWhileAnOlderTabletServerIsRegistered()
+            throws Exception {
+        // an upgraded cluster without databases: the latest levels would keep tablet server 1 out
+        int epochZkVersion = becomeLeader();
+        registerTabletServer(1, NO_FEATURES);
+        registerTabletServer(2, ClusterFeatures.supportedFeatures());
+
+        assertThat(new ClusterFeatureManager(zkClient).initialize(epochZkVersion))
+                .isEqualTo(ClusterFeatureLevels.baseline());
+        assertThat(zkClient.getClusterFeatureLevels().get().data()).isEmpty();
+    }
+
+    @Test
+    void testClusterWithoutDatabaseStartsAtTheBaselinesWhileAnOlderCoordinatorIsRegistered()
+            throws Exception {
+        // a standby of an older release could take over, and tablet servers would refuse it
+        int epochZkVersion = becomeLeader();
+        registerCoordinator("c1", NO_FEATURES);
+
+        assertThat(new ClusterFeatureManager(zkClient).initialize(epochZkVersion))
+                .isEqualTo(ClusterFeatureLevels.baseline());
+        assertThat(zkClient.getClusterFeatureLevels().get().data()).isEmpty();
+    }
+
+    @Test
+    void testNewClusterStartsAtTheLatestLevelsWithUpgradedServersRegistered() throws Exception {
+        int epochZkVersion = becomeLeader();
+        registerCoordinator("c1", ClusterFeatures.supportedFeatures());
+        registerTabletServer(1, ClusterFeatures.supportedFeatures());
+
+        assertThat(new ClusterFeatureManager(zkClient).initialize(epochZkVersion))
+                .isEqualTo(ClusterFeatureLevels.latest());
+    }
+
+    @Test
     void testUpgradedClusterStartsAtTheBaselines() throws Exception {
         // a cluster that ran a version without cluster features has databases but no levels
         zkClient.registerDatabase(

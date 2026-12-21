@@ -85,10 +85,12 @@ public class ClusterFeatureManager {
      * coordinator takes leadership, before it creates anything else in ZooKeeper.
      *
      * <p>A cluster without stored levels is either new, or was upgraded from a version without
-     * cluster features. A new cluster, one whose ZooKeeper holds no database yet, starts with every
-     * feature at the latest level this coordinator supports. An upgraded cluster starts with every
-     * feature at its baseline, because its servers may not all be upgraded yet, and the operator
-     * raises the levels afterwards.
+     * cluster features. A new cluster starts with every feature at the latest level this
+     * coordinator supports. It is new if its ZooKeeper holds no database yet, which works because
+     * this runs before the default database is created and every release creates that database, and
+     * if every registered coordinator and tablet server supports those levels. Any other cluster
+     * starts with every feature at its baseline, because its servers may not all be upgraded yet,
+     * and the operator raises the levels afterwards.
      */
     public ClusterFeatureLevels initialize(int coordinatorEpochZkVersion) throws Exception {
         Set<Integer> unreadable = new TreeSet<>();
@@ -102,7 +104,22 @@ public class ClusterFeatureManager {
             checkNoTabletServerAhead(true, levels, stored.get().zkVersion(), appliedByServer);
             return levels;
         }
-        boolean newCluster = zkClient.listDatabases().isEmpty();
+        boolean newCluster = false;
+        if (zkClient.listDatabases().isEmpty()) {
+            List<String> blocking = serversNotSupporting(ClusterFeatureLevels.latest());
+            if (blocking.isEmpty()) {
+                newCluster = true;
+            } else {
+                // no database is a strong sign of a new cluster, but a registered server of an
+                // older release would be kept out at the latest levels, so start where it fits
+                LOG.warn(
+                        "ZooKeeper holds no database, but these servers don't support the latest "
+                                + "cluster feature levels {}: {}. Starting at the baselines. "
+                                + "Raise the levels once every server is upgraded.",
+                        ClusterFeatureLevels.latest(),
+                        blocking);
+            }
+        }
         ClusterFeatureLevels initial =
                 newCluster ? ClusterFeatureLevels.latest() : ClusterFeatureLevels.baseline();
         checkCanStartAt(initial, ClusterFeatures.supportedFeatures());
@@ -123,8 +140,8 @@ public class ClusterFeatureManager {
             return ClusterFeatures.finalizedLevels(zkClient);
         }
         LOG.info(
-                "Initialized the cluster feature levels of {} cluster to {}.",
-                newCluster ? "a new" : "an upgraded",
+                "Initialized the cluster feature levels of {} to {}.",
+                newCluster ? "a new cluster" : "a cluster whose servers may not support more",
                 initial);
         return initial;
     }
@@ -405,6 +422,30 @@ public class ClusterFeatureManager {
                                 feature.featureName(), level, unsupported));
             }
         }
+    }
+
+    /**
+     * The registered coordinators and tablet servers that don't support the given levels, named for
+     * messages. A server of a release without cluster features supports only the baselines.
+     */
+    private List<String> serversNotSupporting(ClusterFeatureLevels levels) throws Exception {
+        Set<Integer> registered = new HashSet<>();
+        for (int serverId : zkClient.getSortedTabletServerList()) {
+            registered.add(serverId);
+        }
+        List<String> notSupporting = new ArrayList<>();
+        serverFeatures(registered)
+                .forEach(
+                        (server, features) -> {
+                            for (ClusterFeature feature : ClusterFeature.values()) {
+                                if (!ClusterFeatures.supportedRange(features, feature)
+                                        .contains(levels.level(feature))) {
+                                    notSupporting.add(server);
+                                    return;
+                                }
+                            }
+                        });
+        return notSupporting;
     }
 
     /**
