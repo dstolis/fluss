@@ -19,8 +19,6 @@ package org.apache.fluss.server.zk.data;
 
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
-import org.apache.fluss.utils.json.JsonDeserializer;
-import org.apache.fluss.utils.json.JsonSerializer;
 
 import java.io.IOException;
 import java.util.Iterator;
@@ -28,31 +26,14 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /**
- * Json serializer and deserializer for the finalized cluster feature levels, a map of feature name
- * to level. Only features above their baseline level are stored.
+ * Json helpers for the {@code levels} field of cluster feature levels, a map of feature name to
+ * level, shared by {@link StoredClusterFeatureLevels} and {@link AppliedClusterFeatures}.
  */
-public class ClusterFeatureLevelsJsonSerde
-        implements JsonSerializer<Map<String, Integer>>, JsonDeserializer<Map<String, Integer>> {
+public final class ClusterFeatureLevelsJsonSerde {
 
-    public static final ClusterFeatureLevelsJsonSerde INSTANCE =
-            new ClusterFeatureLevelsJsonSerde();
-
-    private static final String VERSION_KEY = "version";
     private static final String LEVELS = "levels";
-    private static final int VERSION = 1;
 
-    @Override
-    public void serialize(Map<String, Integer> levels, JsonGenerator generator) throws IOException {
-        generator.writeStartObject();
-        generator.writeNumberField(VERSION_KEY, VERSION);
-        writeLevelsField(levels, generator);
-        generator.writeEndObject();
-    }
-
-    @Override
-    public Map<String, Integer> deserialize(JsonNode node) {
-        return readLevelsField(node);
-    }
+    private ClusterFeatureLevelsJsonSerde() {}
 
     /** Writes the levels as the {@code levels} field of the object being written. */
     static void writeLevelsField(Map<String, Integer> levels, JsonGenerator generator)

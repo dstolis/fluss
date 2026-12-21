@@ -44,6 +44,11 @@ pub struct ApiVersionsResponse {
     /// servers report it. A feature that is not reported is at its baseline level.
     #[prost(message, repeated, tag = "3")]
     pub finalized_features: ::prost::alloc::vec::Vec<PbClusterFeatureLevel>,
+    /// The feature epoch of the finalized levels the tablet server reports. A client keeps the levels
+    /// reported with the highest epoch it has seen and replaces them only with those of a higher
+    /// epoch, even if a level in them is lower. Absent while the cluster has not stored its levels.
+    #[prost(int32, optional, tag = "4")]
+    pub finalized_features_epoch: ::core::option::Option<i32>,
 }
 /// get schema request and response
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

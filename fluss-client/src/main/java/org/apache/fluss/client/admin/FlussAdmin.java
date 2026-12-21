@@ -122,6 +122,7 @@ import org.apache.fluss.rpc.messages.RemoveServerTagRequest;
 import org.apache.fluss.rpc.messages.TableExistsRequest;
 import org.apache.fluss.rpc.messages.TableExistsResponse;
 import org.apache.fluss.rpc.messages.UpdateClusterFeaturesRequest;
+import org.apache.fluss.rpc.messages.UpdateClusterFeaturesResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
@@ -1265,14 +1266,14 @@ public class FlussAdmin implements Admin {
     }
 
     @Override
-    public CompletableFuture<Void> updateClusterFeatures(
+    public CompletableFuture<Integer> updateClusterFeatures(
             Map<String, Integer> featureLevels, boolean validateOnly) {
         return updateClusterFeatures(
                 new UpdateClusterFeaturesRequest().setValidateOnly(validateOnly), featureLevels);
     }
 
     @Override
-    public CompletableFuture<Void> updateClusterFeatures(
+    public CompletableFuture<Integer> updateClusterFeatures(
             Map<String, Integer> featureLevels, int expectedFeatureEpoch, boolean validateOnly) {
         return updateClusterFeatures(
                 new UpdateClusterFeaturesRequest()
@@ -1281,12 +1282,14 @@ public class FlussAdmin implements Admin {
                 featureLevels);
     }
 
-    private CompletableFuture<Void> updateClusterFeatures(
+    private CompletableFuture<Integer> updateClusterFeatures(
             UpdateClusterFeaturesRequest request, Map<String, Integer> featureLevels) {
         featureLevels.forEach((name, level) -> request.addFeature().setName(name).setLevel(level));
         // A raise is idempotent, so it is safe to retry after a metadata refresh when the
         // coordinator changed. A coordinator that lost leadership rejects it without any change.
-        return retryableCoordinatorGateway.updateClusterFeatures(request).thenApply(r -> null);
+        return retryableCoordinatorGateway
+                .updateClusterFeatures(request)
+                .thenApply(UpdateClusterFeaturesResponse::getFeatureEpoch);
     }
 
     @VisibleForTesting

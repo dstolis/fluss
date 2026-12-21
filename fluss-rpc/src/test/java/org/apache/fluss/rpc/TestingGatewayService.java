@@ -42,12 +42,21 @@ public class TestingGatewayService extends RpcGatewayService {
     /** The finalized cluster feature levels this server reports, none if null. */
     @Nullable private volatile ClusterFeatureLevels finalizedFeatureLevels;
 
+    /** The feature epoch this server reports with the levels, none if null. */
+    @Nullable private volatile Integer finalizedFeaturesEpoch;
+
     public List<String> getProcessorThreadNames() {
         return new ArrayList<>(processorThreadNames);
     }
 
     public void setFinalizedFeatureLevels(@Nullable ClusterFeatureLevels finalizedFeatureLevels) {
         this.finalizedFeatureLevels = finalizedFeatureLevels;
+        this.finalizedFeaturesEpoch = null;
+    }
+
+    public void setFinalizedFeatures(ClusterFeatureLevels finalizedFeatureLevels, int epoch) {
+        this.finalizedFeatureLevels = finalizedFeatureLevels;
+        this.finalizedFeaturesEpoch = epoch;
     }
 
     @Override
@@ -68,6 +77,10 @@ public class TestingGatewayService extends RpcGatewayService {
         ClusterFeatureLevels levels = finalizedFeatureLevels;
         if (levels != null) {
             levels.reportIn(response);
+        }
+        Integer epoch = finalizedFeaturesEpoch;
+        if (epoch != null) {
+            response.setFinalizedFeaturesEpoch(epoch);
         }
         processorThreadNames.add(Thread.currentThread().getName());
         return CompletableFuture.completedFuture(response);

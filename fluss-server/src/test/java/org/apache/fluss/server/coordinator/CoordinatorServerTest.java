@@ -69,7 +69,8 @@ class CoordinatorServerTest extends ServerTestBase {
         // coordinator that cannot read data of that level must not lead the cluster
         zookeeperClient.updateClusterFeatureLevels(
                 Collections.singletonMap("added-by-a-later-version", 1),
-                zookeeperClient.getClusterFeatureLevels().get().zkVersion(),
+                zookeeperClient.getClusterFeatureLevels().get().zkVersion() + 1,
+                zookeeperClient.getStoredClusterFeatureLevels().get().zkVersion(),
                 ZkVersion.MATCH_ANY_VERSION.getVersion());
         CoordinatorServer server = new CoordinatorServer(createConfiguration());
         try {

@@ -19,7 +19,7 @@ package org.apache.fluss.server.feature;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.rpc.protocol.feature.ClusterFeatureLevels;
-import org.apache.fluss.server.zk.data.ClusterFeatureLevelsJsonSerde;
+import org.apache.fluss.server.zk.data.StoredClusterFeatureLevels;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import java.io.File;
@@ -48,21 +48,26 @@ public final class AppliedClusterFeatureLevelsFile {
 
     private AppliedClusterFeatureLevelsFile() {}
 
-    /** The highest levels kept in the given directories, empty if none keeps any. */
-    public static Optional<ClusterFeatureLevels> read(List<File> dataDirs) throws IOException {
+    /**
+     * The highest levels and the highest feature epoch kept in the given directories, empty if none
+     * keeps any. A file written before the epoch was kept has {@link
+     * StoredClusterFeatureLevels#NO_EPOCH}.
+     */
+    public static Optional<StoredClusterFeatureLevels> read(List<File> dataDirs)
+            throws IOException {
         ClusterFeatureLevels highest = null;
+        int highestEpoch = StoredClusterFeatureLevels.NO_EPOCH;
         for (File dir : dataDirs) {
             File file = new File(dir, FILE_NAME);
             if (!file.exists()) {
                 continue;
             }
-            ClusterFeatureLevels levels;
+            StoredClusterFeatureLevels kept;
             try {
-                levels =
-                        ClusterFeatureLevels.fromMap(
-                                JsonSerdeUtils.readValue(
-                                        Files.readAllBytes(file.toPath()),
-                                        ClusterFeatureLevelsJsonSerde.INSTANCE));
+                kept =
+                        JsonSerdeUtils.readValue(
+                                Files.readAllBytes(file.toPath()),
+                                StoredClusterFeatureLevels.Serde.INSTANCE);
             } catch (Exception e) {
                 throw new IOException(
                         String.format(
@@ -72,16 +77,25 @@ public final class AppliedClusterFeatureLevelsFile {
                                 file),
                         e);
             }
+            ClusterFeatureLevels levels = ClusterFeatureLevels.fromMap(kept.levels());
             highest = highest == null ? levels : highest.max(levels);
+            highestEpoch = Math.max(highestEpoch, kept.epoch());
         }
-        return Optional.ofNullable(highest);
+        return highest == null
+                ? Optional.empty()
+                : Optional.of(new StoredClusterFeatureLevels(highest.toMap(), highestEpoch));
     }
 
-    /** Keeps the given levels in every given directory, replacing what was kept before. */
-    public static void write(List<File> dataDirs, ClusterFeatureLevels levels) throws IOException {
+    /**
+     * Keeps the given levels and their feature epoch in every given directory, replacing what was
+     * kept before.
+     */
+    public static void write(List<File> dataDirs, ClusterFeatureLevels levels, int epoch)
+            throws IOException {
         byte[] json =
                 JsonSerdeUtils.writeValueAsBytes(
-                        levels.toMap(), ClusterFeatureLevelsJsonSerde.INSTANCE);
+                        new StoredClusterFeatureLevels(levels.toMap(), epoch),
+                        StoredClusterFeatureLevels.Serde.INSTANCE);
         for (File dir : dataDirs) {
             Path file = new File(dir, FILE_NAME).toPath();
             Path temporary = new File(dir, FILE_NAME + TEMPORARY_SUFFIX).toPath();

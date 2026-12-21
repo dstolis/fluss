@@ -28,6 +28,7 @@ import org.apache.fluss.rpc.netty.NettyMetrics;
 import org.apache.fluss.rpc.netty.NettyUtils;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.feature.ClusterFeature;
+import org.apache.fluss.rpc.protocol.feature.ClusterFeatureLevels;
 import org.apache.fluss.security.auth.AuthenticationFactory;
 import org.apache.fluss.security.auth.ClientAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
@@ -79,6 +80,16 @@ public final class NettyClient implements RpcClient {
     private final Supplier<ClientAuthenticator> authenticatorSupplier;
 
     private volatile boolean isClosed = false;
+
+    /**
+     * The finalized cluster feature levels reported with the highest feature epoch seen on any
+     * connection. They are replaced only by levels of a higher epoch, even if a level in those is
+     * lower, so that the cluster can lower a level in a future version, and they are kept when the
+     * connection that reported them closes.
+     */
+    private volatile EpochedFeatureLevels highestEpochFeatures =
+            new EpochedFeatureLevels(
+                    ServerConnection.NO_FEATURES_EPOCH, ClusterFeatureLevels.baseline());
 
     public NettyClient(Configuration conf, ClientMetricGroup clientMetricGroup) {
         this.connections = new ConcurrentHashMap<>();
@@ -188,13 +199,33 @@ public final class NettyClient implements RpcClient {
         return connection != null && connection.isReady();
     }
 
+    /**
+     * Returns the finalized level of the given feature: the level reported with the highest feature
+     * epoch, raised to what a connected server implies by the write API versions it advertises, and
+     * to what a connected server that reports no epoch reports.
+     */
     @Override
     public int finalizedFeatureLevel(ClusterFeature feature) {
-        int level = feature.baselineLevel();
+        int level = Math.max(feature.baselineLevel(), highestEpochFeatures.levels.level(feature));
         for (ServerConnection connection : connections.values()) {
-            level = Math.max(level, connection.finalizedFeatureLevel(feature));
+            level = Math.max(level, connection.levelImpliedByWriteVersions(feature));
+            if (connection.finalizedFeaturesEpoch() == ServerConnection.NO_FEATURES_EPOCH) {
+                level = Math.max(level, connection.reportedFinalizedFeatureLevels().level(feature));
+            }
         }
         return level;
+    }
+
+    /** Returns the highest feature epoch a server reported, or -1 if none reported one. */
+    @VisibleForTesting
+    int finalizedFeaturesEpoch() {
+        return highestEpochFeatures.epoch;
+    }
+
+    private synchronized void onFinalizedFeatures(int epoch, ClusterFeatureLevels levels) {
+        if (epoch > highestEpochFeatures.epoch) {
+            highestEpochFeatures = new EpochedFeatureLevels(epoch, levels);
+        }
     }
 
     /** Send an RPC request to the given server and return a future for the response. */
@@ -253,13 +284,25 @@ public final class NettyClient implements RpcClient {
                             // Avoid recursive map updates when connecting fails synchronously.
                             (con, ignore) ->
                                     eventGroup.execute(
-                                            () -> connections.remove(connectionKey, con)));
+                                            () -> connections.remove(connectionKey, con)),
+                            this::onFinalizedFeatures);
                 });
     }
 
     @VisibleForTesting
     Collection<ServerConnection> connections() {
         return connections.values();
+    }
+
+    /** Finalized cluster feature levels with the feature epoch they were reported at. */
+    private static final class EpochedFeatureLevels {
+        private final int epoch;
+        private final ClusterFeatureLevels levels;
+
+        private EpochedFeatureLevels(int epoch, ClusterFeatureLevels levels) {
+            this.epoch = epoch;
+            this.levels = levels;
+        }
     }
 
     /**

@@ -83,6 +83,7 @@ class TabletServerTest extends ServerTestBase {
         // a later version finalized a cluster feature that this version does not know
         zookeeperClient.createClusterFeatureLevels(
                 Collections.singletonMap("added-by-a-later-version", 1),
+                0,
                 ZkVersion.MATCH_ANY_VERSION.getVersion());
         TabletServer tabletServer = new TabletServer(createTabletServerConfiguration());
         try {

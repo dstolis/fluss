@@ -83,9 +83,12 @@ class ClusterFeaturesITCase {
         assertThat(describe()).isEqualTo(new ClusterFeatureDescription(FEATURE, 2, 3));
         assertAppliedLevelOnTabletServers(2);
 
-        // validating a raise changes nothing
-        admin.updateClusterFeatures(level(3), true).get();
+        // validating a raise changes nothing, and returns the epoch it validated against
+        int epoch = admin.describeClusterFeatures().get().epoch();
+        assertThat(admin.updateClusterFeatures(level(3), true).get()).isEqualTo(epoch);
         assertThat(describe().finalizedLevel()).isEqualTo(2);
+        // so does a request for the levels the cluster already has
+        assertThat(admin.updateClusterFeatures(level(2), false).get()).isEqualTo(epoch);
 
         // invalid changes are rejected and change nothing
         assertThatThrownBy(() -> admin.updateClusterFeatures(level(4), false).get())
@@ -102,15 +105,18 @@ class ClusterFeaturesITCase {
         assertThat(describe().finalizedLevel()).isEqualTo(2);
 
         // a raise based on an epoch other than the described one is rejected
-        int epoch = admin.describeClusterFeatures().get().epoch();
         assertThatThrownBy(() -> admin.updateClusterFeatures(level(3), epoch + 1, false).get())
                 .hasRootCauseInstanceOf(InvalidClusterFeatureUpdateException.class)
                 .hasMessageContaining("not the expected " + (epoch + 1));
         assertThat(describe().finalizedLevel()).isEqualTo(2);
 
         // the raise is saved, the epoch goes up, and every tablet server follows it
-        admin.updateClusterFeatures(level(3), epoch, false).get();
+        // the raise returns the epoch it saved the levels at, for watching the servers apply it
+        assertThat(admin.updateClusterFeatures(level(3), epoch, false).get()).isEqualTo(epoch + 1);
         assertThat(admin.describeClusterFeatures().get().epoch()).isEqualTo(epoch + 1);
+        // retrying it returns the same epoch, without raising anything again
+        assertThat(admin.updateClusterFeatures(level(3), false).get()).isEqualTo(epoch + 1);
+        assertThat(admin.updateClusterFeatures(level(3), epoch, false).get()).isEqualTo(epoch + 1);
         assertThat(describe()).isEqualTo(new ClusterFeatureDescription(FEATURE, 3, 3));
         assertAppliedLevelOnTabletServers(3);
         // describe shows every tablet server catching up with the raise

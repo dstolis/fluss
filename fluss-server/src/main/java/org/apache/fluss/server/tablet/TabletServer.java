@@ -332,8 +332,9 @@ public class TabletServer extends ServerBase {
             // asked for
             FinalizedClusterFeatures clusterFeatures = replicaManager.getClusterFeatures();
             clusterFeatures.apply(startLevels.data(), startLevels.zkVersion());
+            VersionedData<ClusterFeatureLevels> applied = clusterFeatures.appliedState();
             AppliedClusterFeatureLevelsFile.write(
-                    localDiskManager.dataDirs(), clusterFeatures.levels());
+                    localDiskManager.dataDirs(), applied.data(), applied.zkVersion());
             clusterFeatures.setStoredLevelsReader(zkClient::getClusterFeatureLevels, ioExecutor);
             // keep the applied levels on disk, and report them, so the coordinator can show who
             // lags behind a raise
@@ -433,11 +434,16 @@ public class TabletServer extends ServerBase {
      * the next change.
      */
     private void keepAppliedClusterFeatures() {
-        ClusterFeatureLevels levels = replicaManager.getClusterFeatures().levels();
+        VersionedData<ClusterFeatureLevels> applied =
+                replicaManager.getClusterFeatures().appliedState();
         try {
-            AppliedClusterFeatureLevelsFile.write(localDiskManager.dataDirs(), levels);
+            AppliedClusterFeatureLevelsFile.write(
+                    localDiskManager.dataDirs(), applied.data(), applied.zkVersion());
         } catch (Exception e) {
-            LOG.warn("Failed to keep the applied cluster feature levels {} on disk.", levels, e);
+            LOG.warn(
+                    "Failed to keep the applied cluster feature levels {} on disk.",
+                    applied.data(),
+                    e);
         }
     }
 
@@ -446,9 +452,9 @@ public class TabletServer extends ServerBase {
      * logged: the report is informational, and the next change or ZooKeeper session reports again.
      */
     private void reportAppliedClusterFeatures() {
-        FinalizedClusterFeatures clusterFeatures = replicaManager.getClusterFeatures();
-        AppliedClusterFeatures applied =
-                AppliedClusterFeatures.of(clusterFeatures.epoch(), clusterFeatures.levels());
+        VersionedData<ClusterFeatureLevels> state =
+                replicaManager.getClusterFeatures().appliedState();
+        AppliedClusterFeatures applied = AppliedClusterFeatures.of(state.zkVersion(), state.data());
         try {
             zkClient.reportAppliedClusterFeatures(serverId, applied);
         } catch (Exception e) {

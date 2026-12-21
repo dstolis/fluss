@@ -28,6 +28,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.AppliedClusterFeatures;
 import org.apache.fluss.server.zk.data.CoordinatorAddress;
+import org.apache.fluss.server.zk.data.StoredClusterFeatureLevels;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 
@@ -44,6 +45,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * Manages the finalized cluster feature levels on the leading coordinator: it creates them when a
@@ -54,9 +56,9 @@ import java.util.TreeMap;
  * write, and a raise is conditional on the version of the node it was validated against, so it
  * cannot overwrite a newer state. Together this keeps a level from ever going down.
  *
- * <p>The version of that node is the feature epoch: it goes up by one with every raise, and never
- * otherwise. An operator can pass the epoch they described to a raise, which is then rejected if
- * another raise happened in between.
+ * <p>The feature epoch is stored in that node with the levels, so that it survives the node being
+ * restored: it goes up by one with every raise, and never otherwise. An operator can pass the epoch
+ * they described to a raise, which is then rejected if another raise happened in between.
  *
  * <p>Like a Kafka controller, which only counts the brokers whose registration it accepted, it only
  * counts the tablet servers the coordinator has admitted to the live tablet servers. A server that
@@ -89,17 +91,34 @@ public class ClusterFeatureManager {
      * raises the levels afterwards.
      */
     public ClusterFeatureLevels initialize(int coordinatorEpochZkVersion) throws Exception {
+        Set<Integer> unreadable = new TreeSet<>();
+        Map<Integer, AppliedClusterFeatures> appliedByServer =
+                zkClient.getAllAppliedClusterFeatures(unreadable);
         Optional<VersionedData<Map<String, Integer>>> stored = zkClient.getClusterFeatureLevels();
         if (stored.isPresent()) {
-            return ClusterFeatureLevels.fromMap(stored.get().data());
+            // a tablet server whose progress can't be read is left out of this safeguard, so that
+            // it can't keep every coordinator from leading
+            ClusterFeatureLevels levels = ClusterFeatureLevels.fromMap(stored.get().data());
+            checkNoTabletServerAhead(true, levels, stored.get().zkVersion(), appliedByServer);
+            return levels;
         }
         boolean newCluster = zkClient.listDatabases().isEmpty();
         ClusterFeatureLevels initial =
                 newCluster ? ClusterFeatureLevels.latest() : ClusterFeatureLevels.baseline();
         checkCanStartAt(initial, ClusterFeatures.supportedFeatures());
-        checkNoTabletServerAppliedMore(initial, zkClient.getAllAppliedClusterFeatures());
+        if (!unreadable.isEmpty()) {
+            throw new IllegalStateException(
+                    String.format(
+                            "The cluster feature levels are not stored at %s under the ZooKeeper "
+                                    + "root, and the levels tablet servers %s applied can't be "
+                                    + "read, so starting again at %s could lower a level. Restart "
+                                    + "these tablet servers, or restore the node, then restart the "
+                                    + "coordinators.",
+                            ZkData.ClusterFeaturesZNode.path(), unreadable, initial));
+        }
+        checkNoTabletServerAhead(false, initial, 0, appliedByServer);
         try {
-            zkClient.createClusterFeatureLevels(initial.toMap(), coordinatorEpochZkVersion);
+            zkClient.createClusterFeatureLevels(initial.toMap(), 0, coordinatorEpochZkVersion);
         } catch (KeeperException.NodeExistsException e) {
             return ClusterFeatures.finalizedLevels(zkClient);
         }
@@ -133,36 +152,57 @@ public class ClusterFeatureManager {
     }
 
     /**
-     * Fails if a running tablet server reports a level above the given initial levels. That happens
-     * when the stored levels of a cluster were lost, for example by a ZooKeeper restore: starting
-     * again at the baseline would lower a level that data was written at. The operator must restore
-     * the stored levels instead.
+     * Fails if a running tablet server reports a level or a feature epoch above the stored ones, or
+     * above the levels a cluster without stored levels would start at. That happens when the stored
+     * levels of a cluster were lost or rolled back, for example by a ZooKeeper restore. Starting
+     * again would lower a level that data was written at, or move the feature epoch backwards, so
+     * that clients which saw the higher epoch ignore the levels of the lower one. The operator must
+     * restore the stored levels with their epoch instead.
+     *
+     * @param stored whether the levels are stored, or the levels a cluster would start at
      */
     @VisibleForTesting
-    static void checkNoTabletServerAppliedMore(
-            ClusterFeatureLevels initial, Map<Integer, AppliedClusterFeatures> appliedByServer) {
-        Map<Integer, ClusterFeatureLevels> higher = new TreeMap<>();
-        ClusterFeatureLevels highest = initial;
+    static void checkNoTabletServerAhead(
+            boolean stored,
+            ClusterFeatureLevels levels,
+            int epoch,
+            Map<Integer, AppliedClusterFeatures> appliedByServer) {
+        Map<Integer, AppliedClusterFeatures> ahead = new TreeMap<>();
+        ClusterFeatureLevels highest = levels;
+        int highestEpoch = epoch;
         for (Map.Entry<Integer, AppliedClusterFeatures> entry : appliedByServer.entrySet()) {
             ClusterFeatureLevels applied = ClusterFeatureLevels.fromMap(entry.getValue().levels());
-            if (!initial.isAtLeast(applied)) {
-                higher.put(entry.getKey(), applied);
+            int appliedEpoch = entry.getValue().epoch();
+            if (!levels.isAtLeast(applied) || appliedEpoch > epoch) {
+                ahead.put(entry.getKey(), entry.getValue());
                 highest = highest.max(applied);
+                highestEpoch = Math.max(highestEpoch, appliedEpoch);
             }
         }
-        if (!higher.isEmpty()) {
+        if (ahead.isEmpty()) {
+            return;
+        }
+        String restore = ZkData.ClusterFeaturesZNode.toJson(highest, highestEpoch);
+        if (stored) {
             throw new IllegalStateException(
                     String.format(
-                            "The cluster feature levels are not stored at %s under the ZooKeeper "
-                                    + "root, but tablet servers %s applied higher levels than "
-                                    + "%s. The node was lost, for example by a ZooKeeper restore, "
-                                    + "and starting again would lower a level. Restore the node, "
-                                    + "for example to %s, then restart the coordinators.",
-                            ZkData.ClusterFeaturesZNode.path(),
-                            higher,
-                            initial,
-                            ZkData.ClusterFeaturesZNode.toJson(highest)));
+                            "The cluster feature levels stored at %s under the ZooKeeper root are "
+                                    + "%s at feature epoch %s, but tablet servers %s applied higher "
+                                    + "levels or a higher epoch. The node was rolled back or "
+                                    + "replaced, for example by a ZooKeeper restore, and going on "
+                                    + "would lower a level or the epoch. Restore the node, for "
+                                    + "example to %s, then restart the coordinators.",
+                            ZkData.ClusterFeaturesZNode.path(), levels, epoch, ahead, restore));
         }
+        throw new IllegalStateException(
+                String.format(
+                        "The cluster feature levels are not stored at %s under the ZooKeeper "
+                                + "root, but tablet servers %s applied higher levels or a higher "
+                                + "epoch than %s at feature epoch %s. The node was lost, for "
+                                + "example by a ZooKeeper restore, and starting again would lower "
+                                + "a level or the epoch. Restore the node, for example to %s, "
+                                + "then restart the coordinators.",
+                        ZkData.ClusterFeaturesZNode.path(), ahead, levels, epoch, restore));
     }
 
     /**
@@ -207,9 +247,9 @@ public class ClusterFeatureManager {
      *     current epoch is
      * @param admittedTabletServers the tablet servers the coordinator has admitted
      * @throws InvalidClusterFeatureUpdateException if a feature is unknown, a level is lowered or
-     *     out of range, the feature epoch is not the expected one, a tablet server that holds
-     *     replicas is offline, or a registered coordinator or admitted tablet server does not
-     *     support a level
+     *     out of range, the feature epoch is not the expected one, the stored levels or their epoch
+     *     are behind what a tablet server applied, a tablet server that holds replicas is offline,
+     *     or a registered coordinator or admitted tablet server does not support a level
      * @throws NotCoordinatorLeaderException if this coordinator lost leadership, in which case
      *     nothing was changed
      */
@@ -220,9 +260,9 @@ public class ClusterFeatureManager {
             int coordinatorEpochZkVersion,
             Set<Integer> admittedTabletServers)
             throws Exception {
-        VersionedData<Map<String, Integer>> stored = storedLevels();
-        int epoch = stored.zkVersion();
-        ClusterFeatureLevels current = ClusterFeatureLevels.fromMap(stored.data());
+        VersionedData<StoredClusterFeatureLevels> stored = storedContent();
+        int epoch = stored.data().epochOr(stored.zkVersion());
+        ClusterFeatureLevels current = ClusterFeatureLevels.fromMap(stored.data().levels());
         ClusterFeatureLevels updated = current;
         for (Map.Entry<String, Integer> requested : requestedLevels.entrySet()) {
             ClusterFeature feature = ClusterFeature.forName(requested.getKey());
@@ -262,12 +302,24 @@ public class ClusterFeatureManager {
                             updated, epoch, expectedEpoch, current));
         }
 
+        try {
+            // the node may have been replaced since this coordinator took leadership
+            checkNoTabletServerAhead(
+                    true, current, epoch, zkClient.getAllAppliedClusterFeatures(new TreeSet<>()));
+        } catch (IllegalStateException e) {
+            throw new InvalidClusterFeatureUpdateException(
+                    "Cannot raise the cluster feature levels to "
+                            + updated
+                            + ". "
+                            + e.getMessage());
+        }
         checkEveryServerSupports(current, updated, admittedTabletServers);
         if (validateOnly) {
             return new VersionedData<>(updated, epoch);
         }
         try {
-            zkClient.updateClusterFeatureLevels(updated.toMap(), epoch, coordinatorEpochZkVersion);
+            zkClient.updateClusterFeatureLevels(
+                    updated.toMap(), epoch + 1, stored.zkVersion(), coordinatorEpochZkVersion);
         } catch (KeeperException.BadVersionException e) {
             throw new NotCoordinatorLeaderException(
                     "The cluster feature levels were not changed, because this coordinator is no "
@@ -278,12 +330,21 @@ public class ClusterFeatureManager {
                 current,
                 updated,
                 epoch + 1);
-        // a successful conditional write moves the node to the next version
         return new VersionedData<>(updated, epoch + 1);
     }
 
     private VersionedData<Map<String, Integer>> storedLevels() throws Exception {
         Optional<VersionedData<Map<String, Integer>>> stored = zkClient.getClusterFeatureLevels();
+        if (!stored.isPresent()) {
+            throw new NotCoordinatorLeaderException(
+                    "The cluster feature levels are not initialized yet, retry later.");
+        }
+        return stored.get();
+    }
+
+    private VersionedData<StoredClusterFeatureLevels> storedContent() throws Exception {
+        Optional<VersionedData<StoredClusterFeatureLevels>> stored =
+                zkClient.getStoredClusterFeatureLevels();
         if (!stored.isPresent()) {
             throw new NotCoordinatorLeaderException(
                     "The cluster feature levels are not initialized yet, retry later.");

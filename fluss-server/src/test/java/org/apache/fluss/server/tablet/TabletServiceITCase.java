@@ -1085,6 +1085,9 @@ public class TabletServiceITCase {
                             assertThat(feature.getName()).isEqualTo("log.record-batch.version");
                             assertThat(feature.getLevel()).isEqualTo(2);
                         });
+        // with the feature epoch of the levels, so clients keep the levels of the highest epoch
+        assertThat(response.hasFinalizedFeaturesEpoch()).isTrue();
+        assertThat(response.getFinalizedFeaturesEpoch()).isEqualTo(0);
         // and from the advertised PRODUCE_LOG version: v2, which carries V3, is left out until
         // the level that allows V3 is applied
         assertThat(produceLog.getMaxVersion()).isEqualTo((short) 1);

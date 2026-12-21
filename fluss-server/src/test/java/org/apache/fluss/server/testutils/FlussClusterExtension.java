@@ -239,6 +239,7 @@ public final class FlussClusterExtension
             // levels exist before the first coordinator of this version takes leadership
             zooKeeperClient.createClusterFeatureLevels(
                     ClusterFeatureLevels.baseline().toMap(),
+                    0,
                     ZkVersion.MATCH_ANY_VERSION.getVersion());
         }
 

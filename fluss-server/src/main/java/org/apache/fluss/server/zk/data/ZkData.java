@@ -918,36 +918,41 @@ public final class ZkData {
             return "/cluster/features";
         }
 
-        public static byte[] encode(Map<String, Integer> levels) {
-            return JsonSerdeUtils.writeValueAsBytes(levels, ClusterFeatureLevelsJsonSerde.INSTANCE);
-        }
-
-        /** The content of the node for the given levels, as an operator would set it. */
-        public static String toJson(ClusterFeatureLevels levels) {
-            return new String(encode(levels.toMap()), StandardCharsets.UTF_8);
+        public static byte[] encode(Map<String, Integer> levels, int epoch) {
+            return JsonSerdeUtils.writeValueAsBytes(
+                    new StoredClusterFeatureLevels(levels, epoch),
+                    StoredClusterFeatureLevels.Serde.INSTANCE);
         }
 
         /**
-         * Decodes the stored levels.
+         * The content of the node for the given levels and feature epoch, as an operator would set
+         * it.
+         */
+        public static String toJson(ClusterFeatureLevels levels, int epoch) {
+            return new String(encode(levels.toMap(), epoch), StandardCharsets.UTF_8);
+        }
+
+        /**
+         * Decodes the stored levels and their feature epoch.
          *
          * @throws UnreadableClusterFeatureLevelsException if the node holds no valid levels, for
          *     example after a hand edit, with what the operator must do to repair it
          */
-        public static Map<String, Integer> decode(byte[] json) {
+        public static StoredClusterFeatureLevels decode(byte[] json) {
             try {
-                return JsonSerdeUtils.readValue(json, ClusterFeatureLevelsJsonSerde.INSTANCE);
+                return JsonSerdeUtils.readValue(json, StoredClusterFeatureLevels.Serde.INSTANCE);
             } catch (Exception e) {
                 throw new UnreadableClusterFeatureLevelsException(
                         String.format(
                                 "The cluster feature levels stored at %s under the ZooKeeper root "
                                         + "can't be read (%s). Set the node to the levels the "
-                                        + "cluster had, for example %s. A tablet server logs the "
-                                        + "levels it applied, and keeps them in %s in its data "
-                                        + "directories. Restart the coordinators after the "
-                                        + "repair.",
+                                        + "cluster had and their feature epoch, for example %s. A "
+                                        + "tablet server logs the levels it applied, and keeps "
+                                        + "them with their epoch in %s in its data directories. "
+                                        + "Restart the coordinators after the repair.",
                                 path(),
                                 e.getMessage(),
-                                toJson(ClusterFeatureLevels.latest()),
+                                toJson(ClusterFeatureLevels.latest(), 1),
                                 AppliedClusterFeatureLevelsFile.FILE_NAME));
             }
         }

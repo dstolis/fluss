@@ -33,6 +33,7 @@ import org.apache.fluss.server.zk.data.CoordinatorAddress;
 import org.apache.fluss.server.zk.data.DatabaseRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TabletServerRegistration;
+import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 
@@ -42,6 +43,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
@@ -308,13 +310,107 @@ class ClusterFeatureManagerTest {
     }
 
     @Test
+    void testFeatureEpochContinuesAfterTheNodeWasRestored() throws Exception {
+        // the node was lost at epoch 5 and restored by hand with its epoch: the znode version
+        // starts again at 0, but the epoch goes on from 5
+        zkClient.registerDatabase(
+                "fluss", DatabaseRegistration.of(DatabaseDescriptor.builder().build()));
+        zkClient.reportAppliedClusterFeatures(0, new AppliedClusterFeatures(5, level(3)));
+        int epochZkVersion = becomeLeader();
+        zkClient.createClusterFeatureLevels(level(3), 5, epochZkVersion);
+        registerTabletServer(0, ClusterFeatures.supportedFeatures());
+        ClusterFeatureManager manager = new ClusterFeatureManager(zkClient);
+        assertThat(manager.initialize(epochZkVersion)).isEqualTo(ClusterFeatureLevels.latest());
+        assertThat(manager.finalizedState().zkVersion()).isEqualTo(5);
+        assertThat(zkClient.getStoredClusterFeatureLevels().get().zkVersion()).isEqualTo(0);
+
+        // restored without the epoch, the epoch would go back to the znode version: refused
+        zkClient.getCuratorClient()
+                .setData()
+                .forPath(
+                        ZkData.ClusterFeaturesZNode.path(),
+                        "{\"version\":1,\"levels\":{\"log.record-batch.version\":3}}"
+                                .getBytes(StandardCharsets.UTF_8));
+        assertThat(manager.finalizedState().zkVersion()).isEqualTo(1);
+        assertThatThrownBy(() -> manager.initialize(epochZkVersion))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("at feature epoch 1")
+                .hasMessageContaining("\"epoch\":5");
+    }
+
+    @Test
+    void testRaiseRejectedWhenTheNodeFellBehindATabletServer() throws Exception {
+        // the node was replaced by hand without its epoch while this coordinator leads: a raise
+        // would store an epoch below the one the tablet servers and their clients already saw
+        int epochZkVersion = startUpgradedCluster();
+        registerTabletServer(0, ClusterFeatures.supportedFeatures());
+        zkClient.reportAppliedClusterFeatures(
+                0, AppliedClusterFeatures.of(5, ClusterFeatureLevels.baseline()));
+        ClusterFeatureManager manager = new ClusterFeatureManager(zkClient);
+
+        for (boolean validateOnly : new boolean[] {true, false}) {
+            assertThatThrownBy(
+                            () ->
+                                    manager.update(
+                                            level(3), validateOnly, null, epochZkVersion, admitted))
+                    .isInstanceOf(InvalidClusterFeatureUpdateException.class)
+                    .hasMessageContaining("at feature epoch 0")
+                    .hasMessageContaining("\"epoch\":5");
+        }
+        assertThat(manager.finalizedState().data()).isEqualTo(ClusterFeatureLevels.baseline());
+        assertThat(manager.finalizedState().zkVersion()).isEqualTo(0);
+
+        // once the node carries the epoch again, the raise goes on from it
+        zkClient.updateClusterFeatureLevels(Collections.emptyMap(), 5, 0, epochZkVersion);
+        assertThat(manager.update(level(3), false, null, epochZkVersion, admitted).zkVersion())
+                .isEqualTo(6);
+    }
+
+    @Test
+    void testUnreadableProgressDoesNotKeepACoordinatorFromLeading() throws Exception {
+        // tablet server 1 reported something this coordinator can't read
+        int epochZkVersion = startUpgradedCluster();
+        registerTabletServer(0, ClusterFeatures.supportedFeatures());
+        registerTabletServer(1, ClusterFeatures.supportedFeatures());
+        zkClient.reportAppliedClusterFeatures(
+                0, AppliedClusterFeatures.of(0, ClusterFeatureLevels.baseline()));
+        reportUnreadableAppliedClusterFeatures(1);
+        ClusterFeatureManager manager = new ClusterFeatureManager(zkClient);
+
+        assertThat(manager.initialize(epochZkVersion)).isEqualTo(ClusterFeatureLevels.baseline());
+        assertThat(manager.update(level(3), false, null, epochZkVersion, admitted).zkVersion())
+                .isEqualTo(1);
+
+        // the servers whose progress can be read are still compared with the stored levels
+        zkClient.reportAppliedClusterFeatures(0, new AppliedClusterFeatures(5, level(3)));
+        assertThatThrownBy(() -> manager.initialize(epochZkVersion))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("\"epoch\":5");
+    }
+
+    @Test
+    void testLostLevelsAreNotStartedAgainWhileProgressIsUnreadable() throws Exception {
+        // without stored levels, what the server applied decides whether it is safe to start again
+        zkClient.registerDatabase(
+                "fluss", DatabaseRegistration.of(DatabaseDescriptor.builder().build()));
+        reportUnreadableAppliedClusterFeatures(1);
+        int epochZkVersion = becomeLeader();
+
+        assertThatThrownBy(() -> new ClusterFeatureManager(zkClient).initialize(epochZkVersion))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("tablet servers [1] applied can't be read");
+        assertThat(zkClient.getClusterFeatureLevels()).isEmpty();
+    }
+
+    @Test
     void testRaiseRejectedWhenTheFeatureEpochChanged() throws Exception {
         int epochZkVersion = startUpgradedCluster();
         registerTabletServer(0, ClusterFeatures.supportedFeatures());
         ClusterFeatureManager manager = new ClusterFeatureManager(zkClient);
         int describedEpoch = manager.finalizedState().zkVersion();
         // the stored levels are written again after the operator described them
-        zkClient.updateClusterFeatureLevels(Collections.emptyMap(), describedEpoch, epochZkVersion);
+        zkClient.updateClusterFeatureLevels(
+                Collections.emptyMap(), describedEpoch + 1, describedEpoch, epochZkVersion);
 
         assertThatThrownBy(
                         () ->
@@ -391,13 +487,16 @@ class ClusterFeatureManagerTest {
     void testWriteBasedOnAnOlderReadFails() throws Exception {
         int epochZkVersion = startUpgradedCluster();
         int readVersion = zkClient.getClusterFeatureLevels().get().zkVersion();
-        zkClient.updateClusterFeatureLevels(level(3), readVersion, epochZkVersion);
+        zkClient.updateClusterFeatureLevels(level(3), readVersion + 1, readVersion, epochZkVersion);
 
         // a writer that still holds the older read must not put the lower levels back
         assertThatThrownBy(
                         () ->
                                 zkClient.updateClusterFeatureLevels(
-                                        Collections.emptyMap(), readVersion, epochZkVersion))
+                                        Collections.emptyMap(),
+                                        readVersion + 1,
+                                        readVersion,
+                                        epochZkVersion))
                 .isInstanceOf(KeeperException.BadVersionException.class);
         assertThat(zkClient.getClusterFeatureLevels().get().data()).containsEntry(FEATURE, 3);
     }
@@ -427,6 +526,15 @@ class ClusterFeatureManagerTest {
                         id,
                         Endpoint.fromListenersString("CLIENT://localhost:9123"),
                         supportedFeatures));
+    }
+
+    private static void reportUnreadableAppliedClusterFeatures(int serverId) throws Exception {
+        zkClient.getCuratorClient()
+                .create()
+                .creatingParentsIfNeeded()
+                .forPath(
+                        ZkData.TabletServerFeatureProgressZNode.path(serverId),
+                        "not-json{".getBytes(StandardCharsets.UTF_8));
     }
 
     /** Registers a tablet server that the coordinator admitted. */

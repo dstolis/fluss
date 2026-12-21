@@ -80,10 +80,10 @@ class ClusterFeaturesWatcherTest {
             assertThat(features.levels()).isEqualTo(ClusterFeatureLevels.baseline());
 
             zkClient.createClusterFeatureLevels(
-                    ClusterFeatureLevels.baseline().toMap(), ANY_COORDINATOR);
+                    ClusterFeatureLevels.baseline().toMap(), 0, ANY_COORDINATOR);
             int version = zkClient.getClusterFeatureLevels().get().zkVersion();
             zkClient.updateClusterFeatureLevels(
-                    ClusterFeatureLevels.latest().toMap(), version, ANY_COORDINATOR);
+                    ClusterFeatureLevels.latest().toMap(), version + 1, version, ANY_COORDINATOR);
             retry(
                     Duration.ofMinutes(1),
                     () -> assertThat(features.levels()).isEqualTo(ClusterFeatureLevels.latest()));
@@ -92,10 +92,14 @@ class ClusterFeaturesWatcherTest {
 
             // a lower stored level must never take effect, whoever wrote it
             zkClient.updateClusterFeatureLevels(
-                    ClusterFeatureLevels.baseline().toMap(), version + 1, ANY_COORDINATOR);
+                    ClusterFeatureLevels.baseline().toMap(),
+                    version + 2,
+                    version + 1,
+                    ANY_COORDINATOR);
             // a level this server does not support is a fatal error
             zkClient.updateClusterFeatureLevels(
                     Collections.singletonMap(LOG_RECORD_BATCH_VERSION.featureName(), 4),
+                    version + 3,
                     version + 2,
                     ANY_COORDINATOR);
             assertThat(fatalError.get(1, TimeUnit.MINUTES))

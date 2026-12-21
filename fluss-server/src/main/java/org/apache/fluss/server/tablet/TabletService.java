@@ -145,6 +145,7 @@ import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
@@ -301,7 +302,9 @@ public final class TabletService extends RpcServiceBase
                             FinalizedClusterFeatures clusterFeatures =
                                     replicaManager.getClusterFeatures();
                             clusterFeatures.refreshIfBelowLatest();
-                            ClusterFeatureLevels applied = clusterFeatures.levels();
+                            VersionedData<ClusterFeatureLevels> appliedState =
+                                    clusterFeatures.appliedState();
+                            ClusterFeatureLevels applied = appliedState.data();
                             for (PbApiVersion apiVersion : response.getApiVersionsList()) {
                                 ApiKeys api = ApiKeys.forId(apiVersion.getApiKey());
                                 apiVersion.setMaxVersion(
@@ -311,6 +314,11 @@ public final class TabletService extends RpcServiceBase
                                                         api, applied)));
                             }
                             applied.reportIn(response);
+                            if (appliedState.zkVersion() != FinalizedClusterFeatures.NO_EPOCH) {
+                                // clients keep the levels of the highest epoch they saw, so that a
+                                // future lower level with a higher epoch replaces them
+                                response.setFinalizedFeaturesEpoch(appliedState.zkVersion());
+                            }
                             return response;
                         });
     }

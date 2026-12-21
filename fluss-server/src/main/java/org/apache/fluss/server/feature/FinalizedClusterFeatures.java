@@ -134,6 +134,15 @@ public class FinalizedClusterFeatures {
     }
 
     /**
+     * The applied levels together with their feature epoch, read at once so that they belong
+     * together: a client that is told an epoch keeps the levels it came with until it sees a higher
+     * one.
+     */
+    public synchronized VersionedData<ClusterFeatureLevels> appliedState() {
+        return new VersionedData<>(levels, epoch);
+    }
+
+    /**
      * Whether the given feature is finalized at the given level or higher, as applied. If the
      * applied level is lower, a read of the stored levels is started in the background, see {@link
      * #refresh}, so a later call sees a raise the watch has not applied yet.

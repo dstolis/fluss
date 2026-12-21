@@ -57,6 +57,7 @@ import org.apache.fluss.server.zk.data.RebalanceTask;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
 import org.apache.fluss.server.zk.data.ResourceAcl;
 import org.apache.fluss.server.zk.data.ServerTags;
+import org.apache.fluss.server.zk.data.StoredClusterFeatureLevels;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.TabletServerRegistration;
@@ -1667,11 +1668,26 @@ public class ZooKeeperClient implements AutoCloseable {
     // --------------------------------------------------------------------------------------------
 
     /**
-     * Reads the finalized cluster feature levels, a map of feature name to level, together with the
-     * ZK version of their znode. It is empty if the znode does not exist yet, which is the case
-     * until the first coordinator of a release with cluster features took leadership.
+     * Reads the finalized cluster feature levels, a map of feature name to level, together with
+     * their feature epoch. It is empty if the znode does not exist yet, which is the case until the
+     * first coordinator of a release with cluster features took leadership.
      */
     public Optional<VersionedData<Map<String, Integer>>> getClusterFeatureLevels()
+            throws Exception {
+        return getStoredClusterFeatureLevels()
+                .map(
+                        stored ->
+                                new VersionedData<>(
+                                        stored.data().levels(),
+                                        stored.data().epochOr(stored.zkVersion())));
+    }
+
+    /**
+     * Reads the content of the znode of the finalized cluster feature levels, together with the ZK
+     * version of the znode, which a conditional update needs. It is empty if the znode does not
+     * exist yet.
+     */
+    public Optional<VersionedData<StoredClusterFeatureLevels>> getStoredClusterFeatureLevels()
             throws Exception {
         Stat stat = new Stat();
         try {
@@ -1688,13 +1704,14 @@ public class ZooKeeperClient implements AutoCloseable {
     }
 
     /**
-     * Creates the znode of the finalized cluster feature levels. The create is fenced on the
-     * coordinator epoch znode ({@link ZkVersion#MATCH_ANY_VERSION} skips the fence), so a deposed
-     * coordinator fails with {@link KeeperException.BadVersionException}. It fails with {@link
-     * KeeperException.NodeExistsException} if the znode exists.
+     * Creates the znode of the finalized cluster feature levels at the given feature epoch. The
+     * create is fenced on the coordinator epoch znode ({@link ZkVersion#MATCH_ANY_VERSION} skips
+     * the fence), so a deposed coordinator fails with {@link KeeperException.BadVersionException}.
+     * It fails with {@link KeeperException.NodeExistsException} if the znode exists.
      */
     public void createClusterFeatureLevels(
-            Map<String, Integer> levels, int expectedCoordinatorEpochZkVersion) throws Exception {
+            Map<String, Integer> levels, int epoch, int expectedCoordinatorEpochZkVersion)
+            throws Exception {
         String path = ZkData.ClusterFeaturesZNode.path();
         zkClient.createContainers(ZKPaths.getPathAndNode(path).getPath());
         List<CuratorOp> ops =
@@ -1702,20 +1719,24 @@ public class ZooKeeperClient implements AutoCloseable {
                         zkClient.transactionOp()
                                 .create()
                                 .withMode(CreateMode.PERSISTENT)
-                                .forPath(path, ZkData.ClusterFeaturesZNode.encode(levels)));
+                                .forPath(path, ZkData.ClusterFeaturesZNode.encode(levels, epoch)));
         zkClient.transaction()
                 .forOperations(wrapRequestsWithEpochCheck(ops, expectedCoordinatorEpochZkVersion));
-        LOG.info("Created the finalized cluster feature levels {} in ZooKeeper.", levels);
+        LOG.info(
+                "Created the finalized cluster feature levels {} at feature epoch {} in ZooKeeper.",
+                levels,
+                epoch);
     }
 
     /**
-     * Replaces the finalized cluster feature levels. The write is conditional on the ZK version the
-     * levels were read with, so it fails if they changed since, and fenced on the coordinator epoch
-     * znode, so it fails for a deposed coordinator. Both failures are a {@link
-     * KeeperException.BadVersionException}.
+     * Replaces the finalized cluster feature levels and their feature epoch. The write is
+     * conditional on the ZK version the levels were read with, so it fails if they changed since,
+     * and fenced on the coordinator epoch znode, so it fails for a deposed coordinator. Both
+     * failures are a {@link KeeperException.BadVersionException}.
      */
     public void updateClusterFeatureLevels(
             Map<String, Integer> levels,
+            int epoch,
             int expectedZkVersion,
             int expectedCoordinatorEpochZkVersion)
             throws Exception {
@@ -1726,10 +1747,14 @@ public class ZooKeeperClient implements AutoCloseable {
                                 .withVersion(expectedZkVersion)
                                 .forPath(
                                         ZkData.ClusterFeaturesZNode.path(),
-                                        ZkData.ClusterFeaturesZNode.encode(levels)));
+                                        ZkData.ClusterFeaturesZNode.encode(levels, epoch)));
         zkClient.transaction()
                 .forOperations(wrapRequestsWithEpochCheck(ops, expectedCoordinatorEpochZkVersion));
-        LOG.info("Updated the finalized cluster feature levels to {} in ZooKeeper.", levels);
+        LOG.info(
+                "Updated the finalized cluster feature levels to {} at feature epoch {} in "
+                        + "ZooKeeper.",
+                levels,
+                epoch);
     }
 
     /**
@@ -1760,14 +1785,33 @@ public class ZooKeeperClient implements AutoCloseable {
                 .forPath(path, data);
     }
 
-    /** Returns the levels every tablet server that is running and reported them has applied. */
-    public Map<Integer, AppliedClusterFeatures> getAllAppliedClusterFeatures() throws Exception {
-        List<String> reported = getChildren(ZkData.TabletServerFeatureProgressZNode.parentPath());
-        int[] ids = new int[reported.size()];
-        for (int i = 0; i < ids.length; i++) {
-            ids[i] = Integer.parseInt(reported.get(i));
+    /**
+     * Returns the levels every tablet server that is running and reported them has applied. A
+     * report that can't be read, for example because a later version wrote it, is left out and its
+     * server is added to {@code unreadable}.
+     */
+    public Map<Integer, AppliedClusterFeatures> getAllAppliedClusterFeatures(
+            Set<Integer> unreadable) throws Exception {
+        Map<Integer, AppliedClusterFeatures> applied = new HashMap<>();
+        for (String child : getChildren(ZkData.TabletServerFeatureProgressZNode.parentPath())) {
+            int tabletServerId = Integer.parseInt(child);
+            Optional<byte[]> data =
+                    getOrEmpty(ZkData.TabletServerFeatureProgressZNode.path(tabletServerId));
+            if (!data.isPresent() || data.get().length == 0) {
+                continue;
+            }
+            try {
+                applied.put(tabletServerId, AppliedClusterFeatures.fromJsonBytes(data.get()));
+            } catch (RuntimeException e) {
+                LOG.warn(
+                        "Cannot read the cluster feature levels tablet server {} reported as "
+                                + "applied.",
+                        tabletServerId,
+                        e);
+                unreadable.add(tabletServerId);
+            }
         }
-        return getAppliedClusterFeatures(ids);
+        return applied;
     }
 
     /**

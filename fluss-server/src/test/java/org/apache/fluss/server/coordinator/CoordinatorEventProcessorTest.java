@@ -415,7 +415,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
     void testTabletServerWithoutFinalizedFeaturesIsKeptOut() throws Exception {
         initCoordinatorChannel();
         zookeeperClient.createClusterFeatureLevels(
-                ClusterFeatureLevels.latest().toMap(), ZkVersion.MATCH_ANY_VERSION.getVersion());
+                ClusterFeatureLevels.latest().toMap(), 0, ZkVersion.MATCH_ANY_VERSION.getVersion());
         // registrations are ephemeral, closing the client removes them again
         try (ZooKeeperClient client =
                 ZOO_KEEPER_EXTENSION_WRAPPER
@@ -465,6 +465,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                     ClusterFeatureLevels.baseline()
                             .with(ClusterFeature.LOG_RECORD_BATCH_VERSION, 3)
                             .toMap(),
+                    0,
                     ZkVersion.MATCH_ANY_VERSION.getVersion());
             eventProcessor.getCoordinatorEventManager().put(new ClusterFeaturesChangedEvent());
 

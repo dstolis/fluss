@@ -113,8 +113,17 @@ final class ServerConnection {
      */
     private volatile ServerApiVersions serverApiVersions;
 
+    /** The feature epoch of a server that reported none. */
+    public static final int NO_FEATURES_EPOCH = -1;
+
     /** The finalized cluster feature levels the remote server reported with its api versions. */
     private volatile ClusterFeatureLevels finalizedFeatureLevels = ClusterFeatureLevels.baseline();
+
+    /** The feature epoch the remote server reported with the levels, if any. */
+    private volatile int finalizedFeaturesEpoch = NO_FEATURES_EPOCH;
+
+    /** Told every reported feature epoch with its levels; only called for a reported epoch. */
+    private final BiConsumer<Integer, ClusterFeatureLevels> finalizedFeaturesListener;
 
     @GuardedBy("lock")
     private int retryAuthCount = 0;
@@ -125,7 +134,24 @@ final class ServerConnection {
             ClientMetricGroup clientMetricGroup,
             ClientAuthenticator authenticator,
             BiConsumer<ServerConnection, Throwable> closeCallback) {
+        this(
+                bootstrap,
+                node,
+                clientMetricGroup,
+                authenticator,
+                closeCallback,
+                (epoch, levels) -> {});
+    }
+
+    ServerConnection(
+            Bootstrap bootstrap,
+            ServerNode node,
+            ClientMetricGroup clientMetricGroup,
+            ClientAuthenticator authenticator,
+            BiConsumer<ServerConnection, Throwable> closeCallback,
+            BiConsumer<Integer, ClusterFeatureLevels> finalizedFeaturesListener) {
         this.node = node;
+        this.finalizedFeaturesListener = finalizedFeaturesListener;
         this.state = ConnectionState.CONNECTING;
         this.connectionMetrics =
                 clientMetricGroup.createConnectionMetricGroup(
@@ -159,8 +185,28 @@ final class ServerConnection {
      */
     public int finalizedFeatureLevel(ClusterFeature feature) {
         return Math.max(
-                finalizedFeatureLevels.level(feature),
-                ApiFeatureContracts.levelImpliedByWriteVersions(feature, this::negotiatedVersion));
+                finalizedFeatureLevels.level(feature), levelImpliedByWriteVersions(feature));
+    }
+
+    /**
+     * Returns the level of the given feature that the versions of the write APIs the server
+     * advertises imply, or the baseline level of the feature if they imply none.
+     */
+    public int levelImpliedByWriteVersions(ClusterFeature feature) {
+        return ApiFeatureContracts.levelImpliedByWriteVersions(feature, this::negotiatedVersion);
+    }
+
+    /** Returns the finalized cluster feature levels the server reported with its API versions. */
+    public ClusterFeatureLevels reportedFinalizedFeatureLevels() {
+        return finalizedFeatureLevels;
+    }
+
+    /**
+     * Returns the feature epoch the server reported with its finalized levels, or {@link
+     * #NO_FEATURES_EPOCH} if it reported none.
+     */
+    public int finalizedFeaturesEpoch() {
+        return finalizedFeaturesEpoch;
     }
 
     /**
@@ -195,10 +241,8 @@ final class ServerConnection {
                                 synchronized (lock) {
                                     serverApiVersions =
                                             new ServerApiVersions(apiVersions.getApiVersionsList());
-                                    finalizedFeatureLevels =
-                                            ClusterFeatureLevels.fromReported(
-                                                    apiVersions.getFinalizedFeaturesList());
                                 }
+                                learnFinalizedFeatures(apiVersions);
                             } else if (cause != null) {
                                 LOG.debug(
                                         "Failed to renegotiate the API versions with {}.",
@@ -208,6 +252,26 @@ final class ServerConnection {
                             renegotiated.complete(null);
                         });
         return renegotiated;
+    }
+
+    /**
+     * Keeps the finalized levels and feature epoch the server reported, and tells the listener
+     * about a reported epoch. The listener must not take the lock of this connection.
+     */
+    private void learnFinalizedFeatures(ApiVersionsResponse response) {
+        ClusterFeatureLevels levels =
+                ClusterFeatureLevels.fromReported(response.getFinalizedFeaturesList());
+        int epoch =
+                response.hasFinalizedFeaturesEpoch()
+                        ? response.getFinalizedFeaturesEpoch()
+                        : NO_FEATURES_EPOCH;
+        // the epoch first: levels that come with an epoch only count through the listener, and a
+        // reader must not take them for levels reported without one
+        finalizedFeaturesEpoch = epoch;
+        finalizedFeatureLevels = levels;
+        if (epoch != NO_FEATURES_EPOCH) {
+            finalizedFeaturesListener.accept(epoch, levels);
+        }
     }
 
     private static ApiVersionsRequest newApiVersionsRequest() {
@@ -539,9 +603,7 @@ final class ServerConnection {
         synchronized (lock) {
             ApiVersionsResponse apiVersionsResponse = (ApiVersionsResponse) response;
             serverApiVersions = new ServerApiVersions(apiVersionsResponse.getApiVersionsList());
-            finalizedFeatureLevels =
-                    ClusterFeatureLevels.fromReported(
-                            apiVersionsResponse.getFinalizedFeaturesList());
+            learnFinalizedFeatures(apiVersionsResponse);
             // send initial token
             sendInitialToken();
         }

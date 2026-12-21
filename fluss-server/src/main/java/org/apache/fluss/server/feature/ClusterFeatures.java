@@ -26,6 +26,7 @@ import org.apache.fluss.rpc.protocol.feature.ClusterFeatureLevels;
 import org.apache.fluss.rpc.protocol.feature.SupportedLevelRange;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
+import org.apache.fluss.server.zk.data.StoredClusterFeatureLevels;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.utils.function.SupplierWithException;
 
@@ -171,18 +172,25 @@ public final class ClusterFeatures {
      * this server does not support them, or they would lower a level the server applied before.
      * Data written at that level may be on its disks, so the server refuses to start and tells the
      * operator to restore the stored levels, which can only go down if their ZooKeeper node was
-     * lost, rolled back or edited by hand.
+     * lost, rolled back or edited by hand. It also refuses to start if the stored feature epoch is
+     * below the one it applied before, because clients that saw the higher epoch would ignore the
+     * levels of the lower one.
+     *
+     * <p>A server that only applied the baseline levels at epoch 0 starts without stored levels:
+     * that is where the next leading coordinator starts a cluster without them, so nothing goes
+     * down.
      *
      * <p>If the stored levels can't be read, a server that applied levels before starts with those,
      * so a rolling restart does not turn into an outage while the node is repaired.
      *
      * @param storedLevels reads the stored levels and their epoch, absent if none are stored
-     * @param appliedBefore the levels this server applied before it was restarted, if any
+     * @param appliedBefore the levels this server applied before it was restarted, with their
+     *     feature epoch, if any
      */
     public static VersionedData<ClusterFeatureLevels> levelsToStartWith(
             SupplierWithException<Optional<VersionedData<Map<String, Integer>>>, Exception>
                     storedLevels,
-            Optional<ClusterFeatureLevels> appliedBefore)
+            Optional<StoredClusterFeatureLevels> appliedBefore)
             throws Exception {
         Optional<VersionedData<Map<String, Integer>>> stored;
         try {
@@ -195,31 +203,47 @@ public final class ClusterFeatures {
                     "{} Starting with the levels this tablet server applied before, {}.",
                     e.getMessage(),
                     appliedBefore.get());
-            return new VersionedData<>(appliedBefore.get(), FinalizedClusterFeatures.NO_EPOCH);
+            return new VersionedData<>(
+                    ClusterFeatureLevels.fromMap(appliedBefore.get().levels()),
+                    appliedBefore.get().epoch());
         }
         if (stored.isPresent()) {
             checkSupportedByThisBuild(stored.get().data());
         }
-        ClusterFeatureLevels before = appliedBefore.orElse(ClusterFeatureLevels.baseline());
+        ClusterFeatureLevels before =
+                appliedBefore.isPresent()
+                        ? ClusterFeatureLevels.fromMap(appliedBefore.get().levels())
+                        : ClusterFeatureLevels.baseline();
+        int epochBefore =
+                appliedBefore.isPresent()
+                        ? appliedBefore.get().epoch()
+                        : StoredClusterFeatureLevels.NO_EPOCH;
         ClusterFeatureLevels current =
                 stored.isPresent()
                         ? ClusterFeatureLevels.fromMap(stored.get().data())
                         : ClusterFeatureLevels.baseline();
-        if (!current.isAtLeast(before)) {
+        int currentEpoch =
+                stored.isPresent() ? stored.get().zkVersion() : FinalizedClusterFeatures.NO_EPOCH;
+        // levels that are not stored yet will be stored at epoch 0
+        boolean epochWentDown = Math.max(0, currentEpoch) < epochBefore;
+        if (!current.isAtLeast(before) || epochWentDown) {
             throw new IllegalStateException(
                     String.format(
-                            "This tablet server applied the cluster feature levels %s before, but "
-                                    + "the levels stored at %s under the ZooKeeper root are %s. "
-                                    + "Levels never go down, because data written at a level may "
-                                    + "exist, so the stored levels were lost, rolled back or "
-                                    + "edited. Restore the node to at least %s.",
+                            "This tablet server applied the cluster feature levels %s at feature "
+                                    + "epoch %s before, but the levels stored at %s under the "
+                                    + "ZooKeeper root are %s. Levels and their epoch never go "
+                                    + "down, because data written at a level may exist and "
+                                    + "clients ignore the levels of a lower epoch, so the stored "
+                                    + "levels were lost, rolled back or edited. Restore the node "
+                                    + "to at least %s.",
                             before,
+                            epochBefore,
                             ZkData.ClusterFeaturesZNode.path(),
-                            stored.isPresent() ? current : "missing",
-                            ZkData.ClusterFeaturesZNode.toJson(before)));
+                            stored.isPresent()
+                                    ? current + " at feature epoch " + currentEpoch
+                                    : "missing",
+                            ZkData.ClusterFeaturesZNode.toJson(before, Math.max(0, epochBefore))));
         }
-        return new VersionedData<>(
-                current,
-                stored.isPresent() ? stored.get().zkVersion() : FinalizedClusterFeatures.NO_EPOCH);
+        return new VersionedData<>(current, currentEpoch);
     }
 }

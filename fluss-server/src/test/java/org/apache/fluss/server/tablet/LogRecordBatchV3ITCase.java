@@ -124,6 +124,8 @@ class LogRecordBatchV3ITCase {
                                 assertThat(feature.getName()).isEqualTo("log.record-batch.version");
                                 assertThat(feature.getLevel()).isEqualTo(3);
                             });
+            // the raise moved the feature epoch up
+            assertThat(versions.getFinalizedFeaturesEpoch()).isGreaterThan(0);
         }
 
         // the level is never lowered, because batches written at level 3 must stay readable

@@ -95,6 +95,7 @@ class ClusterFeaturesTest {
         // a stored feature is above its baseline, so a version that does not know it lacks it
         zkClient.createClusterFeatureLevels(
                 Collections.singletonMap("added-by-a-later-version", 1),
+                0,
                 ZkVersion.MATCH_ANY_VERSION.getVersion());
 
         assertThatThrownBy(() -> ClusterFeatures.checkSupportsFinalizedFeatures(zkClient))
@@ -137,6 +138,7 @@ class ClusterFeaturesTest {
     private static void setFinalizedLevel(int level) throws Exception {
         zkClient.createClusterFeatureLevels(
                 Collections.singletonMap(LOG_RECORD_BATCH_VERSION.featureName(), level),
+                0,
                 ZkVersion.MATCH_ANY_VERSION.getVersion());
     }
 }

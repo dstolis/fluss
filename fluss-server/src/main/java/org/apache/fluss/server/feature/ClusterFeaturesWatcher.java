@@ -20,6 +20,7 @@ package org.apache.fluss.server.feature;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.server.utils.FatalErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.StoredClusterFeatureLevels;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.recipes.cache.ChildData;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.recipes.cache.CuratorCache;
@@ -78,10 +79,11 @@ public class ClusterFeaturesWatcher implements AutoCloseable {
                 return;
             }
             try {
+                StoredClusterFeatureLevels stored =
+                        ZkData.ClusterFeaturesZNode.decode(newData.getData());
                 List<String> unsupported =
                         clusterFeatures.applyStored(
-                                ZkData.ClusterFeaturesZNode.decode(newData.getData()),
-                                newData.getStat().getVersion());
+                                stored.levels(), stored.epochOr(newData.getStat().getVersion()));
                 if (!unsupported.isEmpty()) {
                     fatalErrorHandler.onFatalError(
                             new IllegalStateException(

@@ -170,6 +170,52 @@ final class NettyClientTest {
     }
 
     @Test
+    void testFinalizedFeatureLevelsOfTheHighestEpochWin() throws Exception {
+        ClusterFeatureLevels level3 =
+                ClusterFeatureLevels.baseline().with(LOG_RECORD_BATCH_VERSION, 3);
+        ClusterFeatureLevels level2 = ClusterFeatureLevels.baseline();
+
+        service.setFinalizedFeatures(level3, 1);
+        reconnect();
+        assertThat(nettyClient.finalizedFeaturesEpoch()).isEqualTo(1);
+        assertThat(nettyClient.finalizedFeatureLevel(LOG_RECORD_BATCH_VERSION)).isEqualTo(3);
+
+        // the levels stay known after the connection that reported them closed
+        nettyClient.disconnect(serverNode).get();
+        assertThat(nettyClient.finalizedFeatureLevel(LOG_RECORD_BATCH_VERSION)).isEqualTo(3);
+
+        // a server that has not applied the latest epoch yet does not replace the levels
+        service.setFinalizedFeatures(level2, 0);
+        reconnect();
+        assertThat(nettyClient.finalizedFeaturesEpoch()).isEqualTo(1);
+        assertThat(nettyClient.finalizedFeatureLevel(LOG_RECORD_BATCH_VERSION)).isEqualTo(3);
+
+        // a higher epoch replaces them, even with a lower level, as a future version that can
+        // lower a level would report
+        service.setFinalizedFeatures(level2, 2);
+        reconnect();
+        assertThat(nettyClient.finalizedFeaturesEpoch()).isEqualTo(2);
+        assertThat(nettyClient.finalizedFeatureLevel(LOG_RECORD_BATCH_VERSION)).isEqualTo(2);
+
+        // and an equal epoch does not change them
+        service.setFinalizedFeatures(level3, 2);
+        reconnect();
+        assertThat(nettyClient.finalizedFeatureLevel(LOG_RECORD_BATCH_VERSION)).isEqualTo(2);
+    }
+
+    private void reconnect() throws Exception {
+        nettyClient.disconnect(serverNode).get();
+        nettyClient
+                .sendRequest(
+                        serverNode,
+                        ApiKeys.API_VERSIONS,
+                        new ApiVersionsRequest()
+                                .setClientSoftwareName("testing_client")
+                                .setClientSoftwareVersion("1.0"))
+                .get();
+    }
+
+    @Test
     void testRequestsProcessedInOrder() throws Exception {
         int numRequests = 100;
         List<CompletableFuture<ApiMessage>> futures = new ArrayList<>();

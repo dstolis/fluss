@@ -50,6 +50,10 @@ message ApiVersionsResponse {
   // The finalized level of every cluster feature, as applied on this tablet server. Only tablet
   // servers report it. A feature that is not reported is at its baseline level.
   repeated PbClusterFeatureLevel finalized_features = 3;
+  // The feature epoch of the finalized levels the tablet server reports. A client keeps the levels
+  // reported with the highest epoch it has seen and replaces them only with those of a higher
+  // epoch, even if a level in them is lower. Absent while the cluster has not stored its levels.
+  optional int32 finalized_features_epoch = 4;
 }
 
 // get schema request and response

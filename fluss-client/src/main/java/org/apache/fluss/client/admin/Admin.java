@@ -998,11 +998,19 @@ public interface Admin extends AutoCloseable {
      *       lowered or out of range, or a server blocks the raise. The message names the servers.
      * </ul>
      *
+     * <p>The returned future completes once the raised levels are saved, without waiting for the
+     * tablet servers to apply them. It completes with a feature epoch: after a raise, the epoch of
+     * the raised levels; if the cluster already has the requested levels, the current epoch; and
+     * with {@code validateOnly}, the current epoch the change was validated against. Comparing it
+     * with the applied epoch of each tablet server in {@link #describeClusterFeatures()} tells when
+     * every server has applied the change.
+     *
      * @param featureLevels the new finalized level of each feature, keyed by feature name.
      * @param validateOnly whether to only validate the change.
+     * @return a {@link CompletableFuture} that completes with the feature epoch.
      * @since 1.1
      */
-    CompletableFuture<Void> updateClusterFeatures(
+    CompletableFuture<Integer> updateClusterFeatures(
             Map<String, Integer> featureLevels, boolean validateOnly);
 
     /**
@@ -1016,9 +1024,11 @@ public interface Admin extends AutoCloseable {
      * @param featureLevels the new finalized level of each feature, keyed by feature name.
      * @param expectedFeatureEpoch the feature epoch the caller described.
      * @param validateOnly whether to only validate the change.
+     * @return a {@link CompletableFuture} that completes with the feature epoch, as for {@link
+     *     #updateClusterFeatures(Map, boolean)}.
      * @since 1.1
      */
-    CompletableFuture<Void> updateClusterFeatures(
+    CompletableFuture<Integer> updateClusterFeatures(
             Map<String, Integer> featureLevels, int expectedFeatureEpoch, boolean validateOnly);
 
     /**

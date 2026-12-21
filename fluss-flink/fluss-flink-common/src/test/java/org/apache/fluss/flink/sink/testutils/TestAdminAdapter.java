@@ -373,13 +373,13 @@ public class TestAdminAdapter implements Admin {
     }
 
     @Override
-    public CompletableFuture<Void> updateClusterFeatures(
+    public CompletableFuture<Integer> updateClusterFeatures(
             Map<String, Integer> featureLevels, boolean validateOnly) {
         throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
     }
 
     @Override
-    public CompletableFuture<Void> updateClusterFeatures(
+    public CompletableFuture<Integer> updateClusterFeatures(
             Map<String, Integer> featureLevels, int expectedFeatureEpoch, boolean validateOnly) {
         throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
     }
